@@ -333,7 +333,7 @@ TEST_F(MultiMasterSpnegoTest, TestAuthenticatedLeaderAccess) {
 
   ASSERT_EVENTUALLY([&]() {
     set<string> leader_addresses;
-    static KuduRegex re("\"leader\":\"([^\"]+)\"", 1);
+    static const Regex<1> kRe("\"leader\":\"([^\"]+)\"");
 
     for (int i = 0; i < cluster_->num_masters(); i++) {
       EasyCurl c;
@@ -342,10 +342,9 @@ TEST_F(MultiMasterSpnegoTest, TestAuthenticatedLeaderAccess) {
       ASSERT_OK(c.FetchURL(Substitute("http://$0/api/v1/leader",
                                       cluster_->mini_master(i)->bound_http_addr().ToString()),
                            &buf));
-      vector<string> matches;
-      ASSERT_TRUE(re.Match(buf.ToString(), &matches));
-      ASSERT_EQ(1, matches.size()) << "Expected 1 regex match group, got " << matches.size();
-      leader_addresses.insert(matches[0]);
+      Regex<1>::Matches matches;
+      ASSERT_TRUE(kRe.Match(buf.ToString(), &matches));
+      leader_addresses.insert(matches.front());
     }
 
     // All masters should report the same leader with authentication

@@ -97,12 +97,13 @@ class RestCatalogTest : public RestCatalogTestBase {
   }
 
   static int FindColumnId(string const& schema_json) {
-    vector<string> matches;
-    static KuduRegex re("\\{\"id\":([0-9]+),\"name\":\"key\"", 1);
-    if (!re.Match(schema_json, &matches)) {
+    static const Regex<1> kRe("\\{\"id\":([0-9]+),\"name\":\"key\"");
+
+    Regex<1>::Matches matches;
+    if (!kRe.Match(schema_json, &matches)) {
       return -1;
     }
-    return std::stoi(matches[0]);
+    return std::stoi(matches.front());
   }
 
   static string ConstructTableSchema(int column_id, bool is_there_new_column = false) {
@@ -981,20 +982,16 @@ class MultiMasterTest : public RestCatalogTestBase {
 
 TEST_F(MultiMasterTest, TestGetLeaderEndpoint) {
   set<string> leader_addresses;
-
-  static KuduRegex re("\"leader\":\"([^\"]+)\"", 1);
-
   for (int i = 0; i < cluster_->num_masters(); i++) {
     EasyCurl c;
     faststring buf;
     ASSERT_OK(c.FetchURL(Substitute("http://$0/api/v1/leader",
                                     cluster_->mini_master(i)->bound_http_addr().ToString()),
                          &buf));
-    vector<string> matches;
-    ASSERT_TRUE(re.Match(buf.ToString(), &matches));
-    ASSERT_FALSE(matches.empty()) << "No leader match in: " << buf.ToString();
-
-    leader_addresses.insert(matches[0]);
+    static const Regex<1> kRe("\"leader\":\"([^\"]+)\"");
+    Regex<1>::Matches matches;
+    ASSERT_TRUE(kRe.Match(buf.ToString(), &matches));
+    leader_addresses.insert(matches.front());
   }
 
   // All masters should report the same leader

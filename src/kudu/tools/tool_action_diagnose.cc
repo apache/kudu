@@ -128,14 +128,13 @@ struct MetricNameParams {
 
 // Parses a metric parameter of the form <entity>.<metric>:<display name>.
 Status SplitMetricNameParams(const string& name_str, MetricNameParams* out) {
+  static const Regex<3> kRe("([-_[:alpha:]]+)\\.([-_[:alpha:]]+):?([-_[:alpha:]]+)?");
 
-  vector<string> matches;
-  static KuduRegex re("([-_[:alpha:]]+)\\.([-_[:alpha:]]+):?([-_[:alpha:]]+)?", 3);
-  if (!re.Match(name_str, &matches)) {
+  Regex<3>::Matches matches;
+  if (!kRe.Match(name_str, &matches)) {
     return Status::InvalidArgument(Substitute("could not parse metric "
        "parameter. Expected <entity>.<metric>:<display name>, got $0", name_str));
   }
-  DCHECK_EQ(3, matches.size());
   *out = { std::move(matches[0]), std::move(matches[1]), std::move(matches[2]) };
   return Status::OK();
 }

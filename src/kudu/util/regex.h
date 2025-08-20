@@ -16,41 +16,70 @@
 // under the License.
 #pragma once
 
-#include <mutex>
-#include <string>
-#include <vector>
-
-#include <glog/logging.h>
 #include <regex.h>
 
-// Wrapper around regex_t to get the regex matches from a string.
-class KuduRegex {
+#include <array>
+#include <cstddef>
+#include <string>
+
+#include <glog/logging.h>
+
+#include "kudu/gutil/macros.h"
+
+namespace kudu {
+
+// Wrapper around regex_t to get the regex matches from a string. This class
+// template is parameterized by the number of matching groups in the pattern.
+template<size_t MATCH_NUM = 1>
+class Regex final {
  public:
-  // A regex for the given pattern that is expected to have 'num_matches'
-  // matches.
-  KuduRegex(const char* pattern, size_t num_matches)
-      : num_matches_(num_matches) {
-    CHECK_EQ(0, regcomp(&re_, pattern, REG_EXTENDED));
+  // A handy typedef for the match results returned by the Match() method.
+  typedef std::array<std::string, MATCH_NUM> Matches;
+
+  // Construct an object for the given pattern with 'MATCH_NUM' groups.
+  explicit Regex(const char* pattern) {
+    CHECK_EQ(0, regcomp(&re_, pattern, REG_EXTENDED))
+        << "failed to compile regex for pattern '" << pattern << "'";
+    CHECK_EQ(MATCH_NUM, re_.re_nsub)
+        << "the pattern has " << re_.re_nsub << ", but must have " << MATCH_NUM
+        << " parenthesized subexpressions";
   }
 
-  bool Match(const std::string& in, std::vector<std::string>* matches) {
-    regmatch_t match[num_matches_ + 1];
-    if (regexec(&re_, in.c_str(), num_matches_ + 1, match, 0) != 0) {
+  ~Regex() {
+    regfree(&re_);
+  }
+
+  // Return 'true' if the given string matches the pattern, 'false' otherwise.
+  // If returning true, populate the provided non-null 'matches' out parameter
+  // with sub-expression matching details. The 'matches' out parameter can be
+  // 'nullptr' if match/non-match outcome is the only important result,
+  // and the matching details aren't needed.
+  bool Match(const std::string& in, Matches* matches = nullptr) const {
+    regmatch_t reg_match[MATCH_NUM + 1];
+    if (regexec(&re_, in.c_str(), MATCH_NUM + 1, reg_match, 0) != 0) {
       return false;
     }
-    for (size_t i = 1; i < num_matches_ + 1; ++i) {
-      if (match[i].rm_so == -1) {
-        // An empty string for each optional regex component.
-        matches->emplace_back("");
-      } else {
-        matches->emplace_back(in.substr(match[i].rm_so,
-                                        match[i].rm_eo - match[i].rm_so));
+
+    // Provide pattern matching details, if necessary.
+    if (matches) {
+      for (size_t i = 1; i < MATCH_NUM + 1; ++i) {
+        if (reg_match[i].rm_so == -1) {
+          // An empty string for each optional regex component.
+          (*matches)[i - 1] = "";
+        } else {
+          (*matches)[i - 1] = in.substr(
+              reg_match[i].rm_so, reg_match[i].rm_eo - reg_match[i].rm_so);
+        }
       }
     }
     return true;
   }
 
  private:
-   const size_t num_matches_;
-   regex_t re_;
+  regex_t re_;
+
+  DISALLOW_COPY_AND_ASSIGN(Regex);
 };
+
+} // namespace kudu
+
