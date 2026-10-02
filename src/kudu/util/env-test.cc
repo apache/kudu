@@ -39,6 +39,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -530,12 +531,12 @@ TEST_F(TestEnv, TestReadVFully) {
   ASSERT_OK(file->Write(0, kTestData));
 
   // Setup read parameters
-  size_t size1 = 5;
-  uint8_t scratch1[size1];
-  Slice result1(scratch1, size1);
-  size_t size2 = 5;
-  uint8_t scratch2[size2];
-  Slice result2(scratch2, size2);
+  constexpr const size_t kSize1 = 5;
+  uint8_t scratch1[kSize1];
+  Slice result1(scratch1, kSize1);
+  constexpr const size_t kSize2 = 5;
+  uint8_t scratch2[kSize2];
+  Slice result2(scratch2, kSize2);
   vector<Slice> results = { result1, result2 };
 
   // Force a short read
@@ -638,24 +639,23 @@ TEST_F(TestEnv, TestOverwrite) {
 
 TEST_F(TestEnv, TestReopen) {
   const string test_path = GetTestPath("test_env_wf");
-  const string first = "The quick brown fox";
-  const string second = "jumps over the lazy dog";
+  constexpr const char kFirst[] = "The quick brown fox";
+  constexpr const char kSecond[] = "jumps over the lazy dog";
 
   // Create the file and write to it.
   shared_ptr<WritableFile> writer;
   ASSERT_OK(env_util::OpenFileForWrite(env_, test_path, &writer));
-  ASSERT_OK(writer->Append(first));
-  ASSERT_EQ(first.length(), writer->Size());
+  ASSERT_OK(writer->Append(kFirst));
+  ASSERT_EQ(strlen(kFirst), writer->Size());
   ASSERT_OK(writer->Close());
 
   // Reopen it and append to it.
   WritableFileOptions reopen_opts;
   reopen_opts.mode = Env::MUST_EXIST;
-  ASSERT_OK(env_util::OpenFileForWrite(reopen_opts,
-                                       env_, test_path, &writer));
-  ASSERT_EQ(first.length(), writer->Size());
-  ASSERT_OK(writer->Append(second));
-  ASSERT_EQ(first.length() + second.length(), writer->Size());
+  ASSERT_OK(env_util::OpenFileForWrite(reopen_opts, env_, test_path, &writer));
+  ASSERT_EQ(strlen(kFirst), writer->Size());
+  ASSERT_OK(writer->Append(kSecond));
+  ASSERT_EQ(strlen(kFirst) + strlen(kSecond), writer->Size());
   ASSERT_OK(writer->Close());
 
   // Check that the file has both strings.
@@ -663,11 +663,13 @@ TEST_F(TestEnv, TestReopen) {
   ASSERT_OK(env_util::OpenFileForRandom(env_, test_path, &reader));
   uint64_t size;
   ASSERT_OK(reader->Size(&size));
-  ASSERT_EQ(first.length() + second.length(), size);
-  uint8_t scratch[size];
-  Slice s(scratch, size);
+  constexpr const size_t kTotalSize =
+      (ARRAYSIZE(kFirst) - 1) + (ARRAYSIZE(kSecond) - 1);
+  ASSERT_EQ(kTotalSize, size);
+  uint8_t scratch[kTotalSize];
+  Slice s(scratch, kTotalSize);
   ASSERT_OK(reader->Read(0, s));
-  ASSERT_EQ(first + second, s.ToString());
+  ASSERT_EQ(string(kFirst) + string(kSecond), s.ToString());
 }
 
 TEST_F(TestEnv, TestIsDirectory) {
@@ -914,43 +916,43 @@ TEST_F(TestEnv, TestRWFile) {
   ASSERT_OK(env_->NewRWFile(GetTestPath("foo"), &file));
 
   // Append to it.
-  string kTestData = "abcde";
+  constexpr const char kTestData[] = "abcde";
   ASSERT_OK(file->Write(0, kTestData));
 
   // Read from it.
-  uint8_t scratch[kTestData.length()];
-  Slice result(scratch, kTestData.length());
+  uint8_t scratch[ARRAYSIZE(kTestData) - 1];
+  Slice result(scratch, strlen(kTestData));
   ASSERT_OK(file->Read(0, result));
   ASSERT_EQ(kTestData, result);
   uint64_t sz;
   ASSERT_OK(file->Size(&sz));
-  ASSERT_EQ(kTestData.length(), sz);
+  ASSERT_EQ(strlen(kTestData), sz);
 
   // Read into multiple buffers
-  size_t size1 = 3;
-  uint8_t scratch1[size1];
-  Slice result1(scratch1, size1);
-  size_t size2 = 2;
-  uint8_t scratch2[size2];
-  Slice result2(scratch2, size2);
+  constexpr const size_t kSize1 = 3;
+  uint8_t scratch1[kSize1];
+  Slice result1(scratch1, kSize1);
+  constexpr const size_t kSize2 = 2;
+  uint8_t scratch2[kSize2];
+  Slice result2(scratch2, kSize2);
   vector<Slice> results = { result1, result2 };
   ASSERT_OK(file->ReadV(0, results));
   ASSERT_EQ("abc", result1);
   ASSERT_EQ("de", result2);
 
   // Write past the end of the file and rewrite some of the interior.
-  ASSERT_OK(file->Write(kTestData.length() * 2, kTestData));
-  ASSERT_OK(file->Write(kTestData.length(), kTestData));
+  ASSERT_OK(file->Write(strlen(kTestData) * 2, kTestData));
+  ASSERT_OK(file->Write(strlen(kTestData), kTestData));
   ASSERT_OK(file->Write(1, kTestData));
-  string kNewTestData = "aabcdebcdeabcde";
-  uint8_t scratch3[kNewTestData.length()];
-  Slice result3(scratch3, kNewTestData.length());
+  constexpr const char kNewTestData[] = "aabcdebcdeabcde";
+  uint8_t scratch3[ARRAYSIZE(kNewTestData) - 1];
+  Slice result3(scratch3, strlen(kNewTestData));
   ASSERT_OK(file->Read(0, result3));
 
   // Retest.
   ASSERT_EQ(kNewTestData, result3);
   ASSERT_OK(file->Size(&sz));
-  ASSERT_EQ(kNewTestData.length(), sz);
+  ASSERT_EQ(strlen(kNewTestData), sz);
 
   // Make sure we can't overwrite it.
   RWFileOptions opts;
@@ -960,8 +962,8 @@ TEST_F(TestEnv, TestRWFile) {
   // Reopen it without truncating the existing data.
   opts.mode = Env::MUST_EXIST;
   ASSERT_OK(env_->NewRWFile(opts, GetTestPath("foo"), &file));
-  uint8_t scratch4[kNewTestData.length()];
-  Slice result4(scratch4, kNewTestData.length());
+  uint8_t scratch4[ARRAYSIZE(kNewTestData) - 1];
+  Slice result4(scratch4, strlen(kNewTestData));
   ASSERT_OK(file->Read(0, result4));
   ASSERT_EQ(kNewTestData, result4);
 
@@ -974,11 +976,11 @@ TEST_F(TestEnv, TestRWFile) {
   ASSERT_TRUE(env_->FileExists(bar_path));
   ASSERT_OK(file_two->Write(0, kTestData));
   ASSERT_OK(file_two->Size(&sz));
-  ASSERT_EQ(kTestData.length(), sz);
+  ASSERT_EQ(strlen(kTestData), sz);
 
   ASSERT_OK(env_->NewRWFile(opts, bar_path, &file_two));
   ASSERT_OK(file_two->Size(&sz));
-  ASSERT_EQ(kTestData.length(), sz);
+  ASSERT_EQ(strlen(kTestData), sz);
 }
 
 // Opening an RWFile for random access only changes the kernel's readahead
@@ -987,19 +989,19 @@ TEST_F(TestEnv, TestRWFileRandomAccess) {
   const string kPath = GetTestPath("random_access");
   // Two writes of different lengths and contents, so that reads at the wrong
   // offset or in the wrong order are detected.
-  const string kFirst = "abcd";
-  const string kSecond = "efghij";
+  constexpr const char kFirst[] = "abcd";
+  constexpr const char kSecond[] = "efghij";
   RWFileOptions opts;
   opts.random_access = true;
   unique_ptr<RWFile> file;
   ASSERT_OK(env_->NewRWFile(opts, kPath, &file));
   ASSERT_OK(file->Write(0, kFirst));
-  ASSERT_OK(file->Write(kFirst.length(), kSecond));
+  ASSERT_OK(file->Write(strlen(kFirst), kSecond));
   ASSERT_OK(file->Sync());
 
-  uint8_t scratch[kSecond.length()];
-  Slice result(scratch, kSecond.length());
-  ASSERT_OK(file->Read(kFirst.length(), result));
+  uint8_t scratch[ARRAYSIZE(kSecond) - 1];
+  Slice result(scratch, strlen(kSecond));
+  ASSERT_OK(file->Read(strlen(kFirst), result));
   ASSERT_EQ(kSecond, result);
   ASSERT_OK(file->Close());
 
@@ -1007,8 +1009,8 @@ TEST_F(TestEnv, TestRWFileRandomAccess) {
   ASSERT_OK(env_->NewRWFile(opts, kPath, &file));
   uint64_t sz;
   ASSERT_OK(file->Size(&sz));
-  ASSERT_EQ(kFirst.length() + kSecond.length(), sz);
-  result = Slice(scratch, kFirst.length());
+  ASSERT_EQ(strlen(kFirst) + strlen(kSecond), sz);
+  result = Slice(scratch, strlen(kFirst));
   ASSERT_OK(file->Read(0, result));
   ASSERT_EQ(kFirst, result);
 
@@ -1458,23 +1460,23 @@ TEST_P(TestEncryptedEnv, TestEncryption) {
   opts.is_sensitive = true;
   ASSERT_OK(env_->NewRWFile(opts, kFile, &rw));
 
-  string kTestData =
+  constexpr const char kTestData[] =
       "Hello world! This text is slightly longer than usual to make sure multiple blocks are "
       "encrypted and we can read at unaligned offsets correctly. Lorem ipsum dolor sit amet, "
       "consectetur adipiscing elit.";
 
-  string kTestData2 =
+  constexpr const char kTestData2[] =
       "We also need to append to this file to make sure initialization vectors are calculated "
       "correctly.";
 
   ASSERT_OK(rw->Write(env_->GetEncryptionHeaderSize(), kTestData));
-  ASSERT_OK(rw->Write(env_->GetEncryptionHeaderSize() + kTestData.length(), kTestData2));
+  ASSERT_OK(rw->Write(env_->GetEncryptionHeaderSize() + strlen(kTestData), kTestData2));
 
   // Setup read parameters
-  constexpr size_t size1 = 9;
+  constexpr const size_t size1 = 9;
   uint8_t scratch1[size1];
   Slice result1(scratch1, size1);
-  constexpr size_t size2 = 19;
+  constexpr const size_t size2 = 19;
   uint8_t scratch2[size2];
   Slice result2(scratch2, size2);
   vector<Slice> results = { result1, result2 };
@@ -1514,18 +1516,19 @@ TEST_P(TestEncryptedEnv, TestEncryption) {
   RandomAccessFileOptions random_opts;
   random_opts.is_sensitive = true;
   ASSERT_OK(env_->NewRandomAccessFile(random_opts, kFile, &random));
-  size_t size = kTestData.length() + kTestData2.length();
-  uint8_t scratch[size];
-  Slice result(scratch, size);
+  constexpr const size_t kSize =
+      (ARRAYSIZE(kTestData) - 1) + (ARRAYSIZE(kTestData2) - 1);
+  uint8_t scratch[kSize];
+  Slice result(scratch, kSize);
   ASSERT_OK(random->Read(env_->GetEncryptionHeaderSize(), result));
-  ASSERT_EQ(kTestData + kTestData2, result);
+  ASSERT_EQ(string(kTestData) + string(kTestData2), result);
 
   // Read a SequentialFile until EOF.
   ASSERT_OK(env_->NewSequentialFile(seq_opts, kFile, &seq_file));
-  uint8_t scratch3[size + 10];
-  Slice result3(scratch3, size + 10);
+  uint8_t scratch3[kSize + 10];
+  Slice result3(scratch3, kSize + 10);
   ASSERT_OK(seq_file->Read(&result3));
-  ASSERT_EQ(kTestData + kTestData2, result3);
+  ASSERT_EQ(string(kTestData) + string(kTestData2), result3);
 }
 
 // Verifies that for an encrypted RandomAccessFile, the (ReadRaw + Decrypt)
@@ -1675,9 +1678,9 @@ TEST_P(TestEncryptedEnv, TestPreallocatedReadEncryptedFile) {
 
   ASSERT_OK(rw->PreAllocate(0, 1024, RWFile::CHANGE_FILE_SIZE));
 
-  size_t size = 10;
-  uint8_t scratch[size];
-  Slice result(scratch, size);
+  constexpr const size_t kSize = 10;
+  uint8_t scratch[kSize];
+  Slice result(scratch, kSize);
   vector<Slice> results = {result};
   ASSERT_OK(rw->ReadV(env_->GetEncryptionHeaderSize(), results));
   ASSERT_TRUE(IsAllZeros(result));
