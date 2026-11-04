@@ -2751,9 +2751,14 @@ namespace {
 // not or Status::InvalidArgument() if it is.
 Status VerifyNotAncientHistory(Tablet* tablet, ReadMode read_mode, Timestamp timestamp,
                                const string& timestamp_desc) {
+  // Only READ_AT_SNAPSHOT and READ_YOUR_WRITES scans use the ancient history
+  // mark. Computing it is a call into the time source, so skip it for the
+  // other modes.
+  if (read_mode != READ_AT_SNAPSHOT && read_mode != READ_YOUR_WRITES) {
+    return Status::OK();
+  }
   tablet::HistoryGcOpts history_gc_opts = tablet->GetHistoryGcOpts();
-  if ((read_mode == READ_AT_SNAPSHOT || read_mode == READ_YOUR_WRITES) &&
-      history_gc_opts.IsAncientHistory(timestamp)) {
+  if (history_gc_opts.IsAncientHistory(timestamp)) {
     return Status::InvalidArgument(
         Substitute("$0 is earlier than the ancient history mark. Consider "
                    "increasing the value of the configuration parameter "
