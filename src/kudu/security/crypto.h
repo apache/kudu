@@ -26,7 +26,6 @@
 #include <cstddef>
 #include <string>
 
-#include "kudu/gutil/port.h"
 #include "kudu/util/openssl_util.h"
 
 // Forward declarations for the OpenSSL typedefs.

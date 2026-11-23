@@ -24,6 +24,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+// IWYU pragma: no_include <openssl/buffer.h>
 
 #include <functional>
 #include <memory>
@@ -178,15 +179,7 @@ Status Cert::GetSignatureHashAlgorithm(int* digest_nid_out) const {
   SCOPED_OPENSSL_NO_PENDING_ERRORS;
   // Find the signature type of the certificate. This corresponds to the digest
   // (hash) algorithm, and the public key type which signed the cert.
-
-#if OPENSSL_VERSION_NUMBER >= 0x10002000L
   int signature_nid = X509_get_signature_nid(GetTopOfChainX509());
-#else
-  // Older version of OpenSSL appear not to have a public way to get the
-  // signature digest method from a certificate. Instead, we reach into the
-  // 'private' internals.
-  int signature_nid = OBJ_obj2nid(GetTopOfChainX509()->sig_alg->algorithm);
-#endif
 
   // Retrieve the digest algorithm type.
   //

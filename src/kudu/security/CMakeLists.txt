@@ -58,11 +58,6 @@ if(HAVE_KRB5_GET_INIT_CREDS_OPT_SET_OUT_CCACHE)
   add_definitions(-DHAVE_KRB5_GET_INIT_CREDS_OPT_SET_OUT_CCACHE=1)
 endif()
 
-# Fall back to using the ported functionality if we're using an older version of OpenSSL.
-if (${OPENSSL_VERSION} VERSION_LESS "1.0.2")
-  set(PORTED_X509_CHECK_HOST_CC "x509_check_host.cc")
-endif()
-
 set(SECURITY_SRCS
   ca/cert_management.cc
   cert.cc
@@ -70,7 +65,6 @@ set(SECURITY_SRCS
   kerberos_util.cc
   gssapi.cc
   init.cc
-  ${PORTED_X509_CHECK_HOST_CC}
   security_flags.cc
   simple_acl.cc
   tls_context.cc

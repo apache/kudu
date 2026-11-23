@@ -23,7 +23,6 @@
 #include <string>
 #include <vector>
 
-#include "kudu/gutil/port.h"
 #include "kudu/security/cert.h" // IWYU pragma: keep
 #include "kudu/util/openssl_util.h"
 #include "kudu/util/rw_mutex.h"

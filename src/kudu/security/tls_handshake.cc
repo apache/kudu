@@ -18,6 +18,9 @@
 #include "kudu/security/tls_handshake.h"
 
 #include <openssl/crypto.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/prov_ssl.h>
+#endif
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -36,10 +39,6 @@
 #include "kudu/util/openssl_util.h"
 #include "kudu/util/status.h"
 #include "kudu/util/trace.h"
-
-#if OPENSSL_VERSION_NUMBER < 0x10002000L
-#include "kudu/security/x509_check_host.h"
-#endif // OPENSSL_VERSION_NUMBER
 
 #ifndef TLS1_3_VERSION
 #define TLS1_3_VERSION 0x0304

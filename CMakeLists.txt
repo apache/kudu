@@ -1236,10 +1236,11 @@ endif()
 
 ## OpenSSL
 ##
-## Version 1.0.0 or higher is required because we are using the following
-## features introduced started OpenSSL 1.0.0:
-##   * The new breed of functions to work with the X509_EXTENSION stack
-##   * automatic usage of &errno as a safe per-thread identifier
+## Version 1.0.2 or higher is required because we are using the following API
+## features:
+##   * the new breed of functions to work with the X509_EXTENSION stack (1.0.0)
+##   * automatic usage of &errno as a safe per-thread identifier (1.0.0)
+##   * X509_check_host() (1.0.2, see see [1] for details)
 ##
 ## If having multiple OpenSSL libraries installed on the system,
 ## use the OPENSSL_ROOT_DIR cmake flag to specify where to look for the proper
@@ -1247,7 +1248,8 @@ endif()
 ##
 ##   cmake -DOPENSSL_ROOT_DIR=/usr/local/opt/openssl ...
 ##
-find_package(OpenSSL 1.0.0 REQUIRED)
+## [1] https://docs.openssl.org/1.0.2/man3/X509_check_host/
+find_package(OpenSSL 1.0.2 REQUIRED)
 include_directories(SYSTEM ${OPENSSL_INCLUDE_DIR})
 ADD_THIRDPARTY_LIB(openssl_ssl
   SHARED_LIB "${OPENSSL_SSL_LIBRARY}")

@@ -17,14 +17,17 @@
 
 #pragma once
 
+#include <openssl/crypto.h>
 #include <openssl/ssl.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/types.h>
+#endif
 #include <openssl/x509.h>
 
 #include <optional>
 #include <string>
 #include <vector>
 
-#include "kudu/gutil/port.h"
 #include "kudu/util/openssl_util.h"
 
 typedef struct X509_name_st X509_NAME;

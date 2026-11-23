@@ -32,6 +32,7 @@
 
 #include <glog/logging.h>
 
+#include "kudu/gutil/port.h"
 #include "kudu/gutil/strings/substitute.h"
 #include "kudu/util/openssl_util.h"
 #include "kudu/util/openssl_util_bio.h"
@@ -201,13 +202,8 @@ Status PublicKey::VerifySignature(DigestType digest,
                      "error initializing verification digest");
   OPENSSL_RET_NOT_OK(EVP_DigestVerifyUpdate(md_ctx.get(), data.data(), data.size()),
                      "error verifying data signature");
-#if OPENSSL_VERSION_NUMBER < 0x10002000L
-  unsigned char* sig_data = reinterpret_cast<unsigned char*>(
-      const_cast<char*>(signature.data()));
-#else
   const unsigned char* sig_data = reinterpret_cast<const unsigned char*>(
       signature.data());
-#endif
   // The success is indicated by return code 1. All other values means
   // either wrong signature or error while performing signature verification.
   const int rc = EVP_DigestVerifyFinal(md_ctx.get(), sig_data, signature.size());
