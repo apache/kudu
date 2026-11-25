@@ -17,6 +17,7 @@
 
 #include "kudu/master/txn_manager.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -52,6 +53,7 @@ using kudu::cluster::InternalMiniCluster;
 using kudu::cluster::InternalMiniClusterOptions;
 using kudu::rpc::RpcController;
 using kudu::transactions::TxnStatePB;
+using std::min;
 using std::string;
 using std::thread;
 using std::unique_ptr;
@@ -228,6 +230,8 @@ TEST_F(TxnManagerTest, LazyInitialization) {
 // Scenario to verify that the lazy initialization of the TxnManager works as
 // expected in the presence of multiple concurrent calls.
 TEST_F(TxnManagerTest, LazyInitializationConcurrentCalls) {
+  // Upper limit for number of threads. 16 is enough to test what we want.
+  constexpr int kMaxThreadCount = 16;
   // In this functor CHECK_ is used instead of ASSERT_ because it's targeted
   // for multi-thread use.
   const auto txn_initiator = [this](size_t txn_num, Barrier* b) {
@@ -253,7 +257,7 @@ TEST_F(TxnManagerTest, LazyInitializationConcurrentCalls) {
 
   static constexpr int64_t kNumCallsPerThread = 8;
   const int kNumCPUs = base::NumCPUs();
-  const size_t kNumThreads = 2 * kNumCPUs;
+  const size_t kNumThreads = min(2 * kNumCPUs, kMaxThreadCount);
   vector<thread> threads;
   threads.reserve(kNumThreads);
   Barrier barrier(kNumThreads);
@@ -403,6 +407,10 @@ TEST_F(TxnManagerTest, AbortedTransactionLifecycle) {
 TEST_F(TxnManagerTest, BeginManyTransactions) {
   SKIP_IF_SLOW_NOT_ALLOWED();
 
+  // The test has a part that scales linearly with the number of threads.
+  // This should keep it below 10 minutes on a normal modern CPU.
+  constexpr int kMaxThreadCount = 16;
+
   // In this functor CHECK_ is used instead of ASSERT_ because it's targeted
   // for multi-thread use, and ASSERT_ macros do not seem working as expected
   // in such case.
@@ -486,7 +494,7 @@ TEST_F(TxnManagerTest, BeginManyTransactions) {
     const int64_t kNumTransactionsPerThread =
         FLAGS_txn_manager_status_table_range_partition_span * 2;
     const int kNumCPUs = base::NumCPUs();
-    const size_t kNumThreads = 2 * kNumCPUs;
+    const size_t kNumThreads = min(2 * kNumCPUs, kMaxThreadCount);
     vector<thread> threads;
     threads.reserve(kNumThreads);
     vector<vector<int64_t>> txn_ids_per_thread(kNumThreads);
