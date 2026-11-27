@@ -422,6 +422,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   FRIEND_TEST(RaftConsensusQuorumTest, FollowerCmetaFlushedExactlyOncePerTermAdvance);
   FRIEND_TEST(RaftConsensusQuorumTest, DuplicateRequestVoteWhileCmetaFlushPending);
   FRIEND_TEST(RaftConsensusQuorumTest, PendingVoteInfoPersistedOnShutdown);
+  FRIEND_TEST(RaftConsensusQuorumTest, RequestVoteWhileWalSyncPending);
   FRIEND_TEST(RaftConsensusQuorumTest, TestConsensusContinuesIfAMinorityFallsBehind);
   FRIEND_TEST(RaftConsensusQuorumTest, TestConsensusStopsIfAMajorityFallsBehind);
   FRIEND_TEST(RaftConsensusQuorumTest, TestLeaderElectionWithQuiescedQuorum);
@@ -548,12 +549,18 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // 'lock_' must be held for configuration change before calling.
   Status BecomeReplicaUnlocked(std::optional<MonoDelta> fd_delta = std::nullopt);
 
-  // Updates the state in a replica by storing the received operations in the log
-  // and triggering the required ops. This method won't return until all
-  // operations have been stored in the log and all Prepares() have been completed,
-  // and a replica cannot accept any more Update() requests until this is done.
+  // Updates the state in a replica by storing the received operations in the
+  // log and triggering the required ops. This method doesn't return until all
+  // operations have been scheduled to be stored in the log and all Prepares()
+  // have been completed. Waiting for appends to the log to be persisted is done
+  // in the outer scope, i.e. in Update(). A replica can start processing next
+  // Update() requests once UpdateReplica() returns and while in-flight
+  // operations are being persisted into the log, but it waits for every flush
+  // to disk to complete before sending response to the Update() call.
   Status UpdateReplica(const ConsensusRequestPB* request,
                        ConsensusResponsePB* response,
+                       const StatusCallback& wal_sync_status_cb,
+                       bool* need_wait_on_wal_sync,
                        FlushContext* flush_ctx);
 
   // Deduplicates an RPC request making sure that we get only messages that we
@@ -609,7 +616,12 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   std::string GetRequestVoteLogPrefixUnlocked(const VoteRequestPB& request) const;
 
   // Fills the response with the current status, if an update was successful.
-  void FillConsensusResponseOKUnlocked(ConsensusResponsePB* response);
+  // If the 'fast_path' is true, uses OpId reported by
+  // PeerMessageQueue::GetLastPersistedOpId() instead of
+  // PeerMessageQueue::GetLastOpIdInLog().
+  void FillConsensusResponseOKUnlocked(
+      bool fast_path,
+      ConsensusResponsePB* response);
 
   // Fills the response with an error code and error message.
   void FillConsensusResponseError(ConsensusResponsePB* response,
@@ -909,14 +921,18 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // State shared by Raft instances on a given server.
   const ServerContext server_ctx_;
 
-  // TODO(dralves) hack to serialize updates due to repeated/out-of-order messages
-  // should probably be refactored out.
+  // 'update_lock_' protects critical sections in Update(), Replicate(), and
+  // RequestVote() paths in order to preserve logical consistency of events:
+  // e.g., avoid processing multiple vote request on the same tablet replica
+  // in parallel, avoid voting while concurrently processing Update(), etc.
+  // This makes it easier to check and preserve very basic Raft invariants.
   //
-  // Lock ordering note: If both 'update_lock_' and 'lock_' are to be taken,
+  // Lock ordering note: if both 'update_lock_' and 'lock_' are to be taken,
   // 'update_lock_' lock must be taken first.
   mutable simple_spinlock update_lock_;
 
-  // Coarse-grained lock that protects all mutable data members.
+  // Coarse-grained lock that protects all mutable data members that do not
+  // provide thread-safe API.
   mutable simple_spinlock lock_;
 
   std::atomic<State> state_;

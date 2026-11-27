@@ -242,7 +242,7 @@ message NoOpRequestPB {
 // Status message received in the peer responses.
 message ConsensusStatusPB {
 
-  // The last message received (and replicated) by the peer.
+  // The last message received and already replicated/persisted by the peer.
   required OpId last_received = 1;
 
   // The id of the last op that was replicated by the current leader.
@@ -252,7 +252,7 @@ message ConsensusStatusPB {
   //
   // In the case where there is a log matching property error
   // (PRECEDING_ENTRY_DIDNT_MATCH), this field is important and may still be
-  // set, since the leader queue uses this field in conjuction with
+  // set, since the leader queue uses this field in conjunction with
   // last_received to decide on the next id to send to the follower.
   //
   // NOTE: it might seem that the leader itself could track this based on knowing
@@ -261,6 +261,15 @@ message ConsensusStatusPB {
   // to prepare (eg due to memory limiting). In that case, the leader
   // will get a success response but still need to re-send some operations.
   optional OpId last_received_current_leader = 4;
+
+  // The last message received by the peer, but not necessarily
+  // replicated/persisted yet. This information can help the leader's queue
+  // to decide on how fast to send out follow-up requests. When this field
+  // is populated, 'last_received' != 'last_received_pending'. For example,
+  // the peer might have been still in the process of persisting a bunch of
+  // operations from a prior request when it received a duplicate request
+  // and populated this field on its fast/non-blocking response path.
+  optional OpId last_received_pending = 5;
 
   // The last committed index that is known to the peer.
   optional int64 last_committed_idx = 2;

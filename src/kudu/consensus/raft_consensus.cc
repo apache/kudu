@@ -1144,6 +1144,9 @@ void RaftConsensus::TryStartElectionOnPeerTask(const string& peer_uuid) {
 
 Status RaftConsensus::Update(const ConsensusRequestPB* request,
                              ConsensusResponsePB* response) {
+  TRACE_EVENT1("consensus", "RaftConsensus::Update",
+               "tablet", options_.tablet_id);
+
   ++update_calls_for_tests_;
 
   if (PREDICT_FALSE(FLAGS_follower_reject_update_consensus_requests)) {
@@ -1153,13 +1156,28 @@ Status RaftConsensus::Update(const ConsensusRequestPB* request,
 
   response->set_responder_uuid(peer_uuid());
 
-  VLOG_WITH_PREFIX(2) << "Replica received request: " << SecureShortDebugString(*request);
+  VLOG_WITH_PREFIX(2) << ToString() << ": " << SecureShortDebugString(*request)
+      << ": request received";
 
+  // Consensus metadata flush context used to schedule cmeta flush and wait
+  // for the consensus metadata to be persisted on disk.
   FlushContext flush_ctx(cmeta_flush_pool_token_.get(), cmeta_.get());
+
+  // WAL synchronizer to wait for the appended entries to be persisted on disk.
+  Synchronizer wal_synchronizer;
+
+  // Whether it's necessary to wait on 'wal_synchronizer' after UpdateReplica()
+  // returns.
+  bool need_wait_on_wal_sync = false;
+
   Status s;
   {
     std::lock_guard lock(update_lock_);
-    s = UpdateReplica(request, response, &flush_ctx);
+    s = UpdateReplica(request,
+                      response,
+                      wal_synchronizer.AsStatusCallback(),
+                      &need_wait_on_wal_sync,
+                      &flush_ctx);
     if (PREDICT_FALSE(VLOG_IS_ON(1))) {
       if (request->ops().empty()) {
         VLOG_WITH_PREFIX(1)
@@ -1168,7 +1186,32 @@ Status RaftConsensus::Update(const ConsensusRequestPB* request,
       }
     }
   }
+  TRACE("waiting for cmeta flush");
   CHECK_OK(WaitForScheduledCmetaFlush(flush_ctx));
+  TRACE("cmeta flush complete");
+
+  // If necessary, wait for the WAL append to finish.
+  if (need_wait_on_wal_sync) {
+    TRACE("waiting for log flush");
+    Status wal_wait_status;
+    do {
+      wal_wait_status = wal_synchronizer.WaitFor(
+          MonoDelta::FromMilliseconds(FLAGS_raft_heartbeat_interval_ms));
+      // If just waiting for our log append to finish lets snooze the timer.
+      // We don't want to fire leader election nor accept vote requests because
+      // we're still processing the Raft message from the leader,
+      // waiting on our own log.
+      if (wal_wait_status.IsTimedOut()) {
+        SnoozeFailureDetector();
+        WithholdVotes();
+      }
+    } while (wal_wait_status.IsTimedOut());
+    CHECK_OK(wal_wait_status);
+    TRACE("log flush complete");
+  }
+  VLOG_WITH_PREFIX(2) << ToString() << ": " << SecureShortDebugString(*request)
+      << ": request processed with status " << s.ToString();
+
   return s;
 }
 
@@ -1440,13 +1483,11 @@ Status RaftConsensus::CheckLeaderRequestUnlocked(const ConsensusRequestPB* reque
 
 Status RaftConsensus::UpdateReplica(const ConsensusRequestPB* request,
                                     ConsensusResponsePB* response,
+                                    const StatusCallback& wal_sync_status_cb,
+                                    bool* need_wait_on_wal_sync,
                                     FlushContext* flush_ctx) {
-  TRACE_EVENT2("consensus", "RaftConsensus::UpdateReplica",
-               "peer", peer_uuid(),
+  TRACE_EVENT1("consensus", "RaftConsensus::UpdateReplica",
                "tablet", options_.tablet_id);
-  Synchronizer log_synchronizer;
-  StatusCallback sync_status_cb = log_synchronizer.AsStatusCallback();
-
 
   // The ordering of the following operations is crucial, read on for details.
   //
@@ -1463,7 +1504,7 @@ Status RaftConsensus::UpdateReplica(const ConsensusRequestPB* request,
   //
   // 0 - Split/Dedup
   //
-  // We split the operations into replicates and commits and make sure that we don't
+  // We split the operations into replicates and commits and make sure that we
   // don't do anything on operations we've already received in a previous call.
   // This essentially makes this method idempotent.
   //
@@ -1533,14 +1574,14 @@ Status RaftConsensus::UpdateReplica(const ConsensusRequestPB* request,
   //        test. Moreover we need to add more fault injection spots (well that
   //        and actually use the) for each of these steps.
   //        This will be done in a follow up patch.
-  TRACE("Updating replica for $0 ops", request->ops_size());
+  TRACE("UpdateReplica() with $0 ops", request->ops_size());
 
   // The deduplicated request.
   LeaderRequest deduped_req;
   auto& messages = deduped_req.messages;
   {
     ThreadRestrictions::AssertWaitAllowed();
-    std::lock_guard<simple_spinlock> lock(lock_);
+    std::lock_guard lock(lock_);
     RETURN_NOT_OK(CheckRunningUnlocked());
     if (!cmeta_->IsMemberInConfig(peer_uuid(), ACTIVE_CONFIG)) {
       LOG_WITH_PREFIX_UNLOCKED(INFO) << "Allowing update even though not a member of the config";
@@ -1553,7 +1594,7 @@ Status RaftConsensus::UpdateReplica(const ConsensusRequestPB* request,
         request, response, &deduped_req, flush_ctx));
     if (response->status().has_error()) {
       // We had an error, like an invalid term, we still fill the response.
-      FillConsensusResponseOKUnlocked(response);
+      FillConsensusResponseOKUnlocked(/*fast_path*/false, response);
       return Status::OK();
     }
 
@@ -1661,9 +1702,10 @@ Status RaftConsensus::UpdateReplica(const ConsensusRequestPB* request,
                                 request->caller_term(),
                                 prepare_status.ToString());
         LOG_WITH_PREFIX_UNLOCKED(INFO) << msg;
-        FillConsensusResponseError(response, ConsensusErrorPB::CANNOT_PREPARE,
+        FillConsensusResponseError(response,
+                                   ConsensusErrorPB::CANNOT_PREPARE,
                                    Status::IllegalState(msg));
-        FillConsensusResponseOKUnlocked(response);
+        FillConsensusResponseOKUnlocked(/*fast_path*/false, response);
         return Status::OK();
       }
     }
@@ -1687,7 +1729,7 @@ Status RaftConsensus::UpdateReplica(const ConsensusRequestPB* request,
       //
       // Since we've prepared, we need to be able to append (or we risk trying to apply
       // later something that wasn't logged). We crash if we can't.
-      CHECK_OK(queue_->AppendOperations(messages, sync_status_cb));
+      CHECK_OK(queue_->AppendOperations(messages, wal_sync_status_cb));
     } else {
       last_from_leader = *deduped_req.preceding_opid;
     }
@@ -1719,57 +1761,75 @@ Status RaftConsensus::UpdateReplica(const ConsensusRequestPB* request,
     // we might apply.
     last_received_cur_leader_ = last_from_leader;
 
-    // Fill the response with the current state. We will not mutate anymore state until
-    // we actually reply to the leader, we'll just wait for the messages to be durable.
-    FillConsensusResponseOKUnlocked(response);
-  }
-  // Release the lock while we wait for the log append to finish so that commits can go through.
-  // We'll re-acquire it before we update the state again.
+    // Switch to the fast path if the effective list of messages is empty.
+    bool fast_path = false;
+    if (PREDICT_FALSE(messages.empty())) {
+      // With the empty message list (e.g., if all the messages in the request
+      // were found duplicate), there will be no wait for operations to be
+      // persisted in the WAL file. However, there might be flush operations
+      // still in flight. Instead of figuring out whether currently pending
+      // WAL operations are relevant to the context of the request and waiting
+      // for them to complete, respond with OpId that is known to be already
+      // persisted into the WAL file for 'ConsensusStatusPB::last_received'
+      // and also populate 'ConsensusStatusPB::last_received_pending' field with
+      // OpId of the last operation appended to the WAL. In the worst case,
+      // some of the operations re-sent by the leader might be found duplicate
+      // again, but it's not a problem. Eventually, the process have to converge
+      // as soon as the WAL catches up with the stream of the incoming updates.
+      // Most importantly, this approach guarantees we don't ever respond with
+      // not-yet-persisted OpId in the 'ConsensusStatusPB::last_received' field
+      // and then crash without persisting the reported operations.
+      fast_path = true;
+    }
 
-  // Update the last replicated op id
-  if (!messages.empty()) {
+    // Fill the response with the current state. We will not mutate anymore
+    // state until we actually reply to the leader, we'll just wait
+    // for the messages to be durable in the WAL.
+    FillConsensusResponseOKUnlocked(fast_path, response);
 
-    // 5 - We wait for the writes to be durable.
-
-    // Note that this is safe because dist consensus now only supports a single outstanding
-    // request at a time and this way we can allow commits to proceed while we wait.
-    TRACE("Waiting on the replicates to finish logging");
-    TRACE_EVENT0("consensus", "Wait for log");
-    Status s;
-    do {
-      s = log_synchronizer.WaitFor(
-          MonoDelta::FromMilliseconds(FLAGS_raft_heartbeat_interval_ms));
-      // If just waiting for our log append to finish lets snooze the timer.
-      // We don't want to fire leader election nor accept vote requests because
-      // we're still processing the Raft message from the leader,
-      // waiting on our own log.
-      if (s.IsTimedOut()) {
-        SnoozeFailureDetector();
-        WithholdVotes();
-      }
-    } while (s.IsTimedOut());
-    RETURN_NOT_OK(s);
-
-    TRACE("finished");
+    // Whether it's necessary to wait on the operations to be persisted
+    // in the WAL.
+    *need_wait_on_wal_sync = !messages.empty();
   }
 
-  VLOG_WITH_PREFIX(2) << "Replica updated. " << ToString()
-                      << ". Request: " << SecureShortDebugString(*request);
+  // 5 - We wait for the writes to be durable.
+  //
+  // The waiting is done outside of this scope, at the call site of this
+  // method in RaftConsensus::Update().
+  //
+  // If anything is being written into the WAL, once this method returns, the
+  // caller (i.e. RaftConsensus::Update()) needs to wait for the written segment
+  // to be persisted on disk before continuing further. The wait is performed
+  // on the synchronizer that produced 'wal_sync_status_cb'.
 
-  TRACE("UpdateReplicas() finished");
+  TRACE("UpdateReplica() finished");
   return Status::OK();
 }
 
-void RaftConsensus::FillConsensusResponseOKUnlocked(ConsensusResponsePB* response) {
+void RaftConsensus::FillConsensusResponseOKUnlocked(
+    bool fast_path,
+    ConsensusResponsePB* response) {
   DCHECK(lock_.is_locked());
   TRACE("Filling consensus response to leader.");
+
   response->set_responder_term(CurrentTermUnlocked());
-  response->mutable_status()->mutable_last_received()->CopyFrom(
-      queue_->GetLastOpIdInLog());
-  response->mutable_status()->mutable_last_received_current_leader()->CopyFrom(
-      last_received_cur_leader_);
-  response->mutable_status()->set_last_committed_idx(
-      queue_->GetCommittedIndex());
+
+  const auto& last_in_log = queue_->GetLastOpIdInLog();
+  const auto& last_persisted = queue_->GetLastPersistedOpId();
+  const auto& last_persisted_cur_leader =
+      (last_persisted.index() <= last_received_cur_leader_.index())
+          ? last_persisted : last_received_cur_leader_;
+
+  auto& status = *(response->mutable_status());
+  status.mutable_last_received()->CopyFrom(
+      fast_path ? last_persisted : last_in_log);
+  status.mutable_last_received_current_leader()->CopyFrom(
+      fast_path ? last_persisted_cur_leader : last_received_cur_leader_);
+  if (fast_path && last_persisted != last_in_log) {
+    status.mutable_last_received_pending()->CopyFrom(last_in_log);
+  }
+  status.set_last_committed_idx(queue_->GetCommittedIndex());
+
   if (PREDICT_TRUE(server_ctx_.quiescing) &&
       server_ctx_.quiescing->load(memory_order::memory_order_relaxed)) {
     response->set_server_quiescing(true);
@@ -1846,8 +1906,11 @@ Status RaftConsensus::RequestVoteImpl(
     }
   }
 
-  // We must acquire the update lock in order to ensure that this vote action
-  // takes place between requests.
+  // To preserve consistency of corresponding run-time data structures, it's
+  // necessary to acquire 'update_lock_' in order to ensure that this vote
+  // action isn't running concurrently with RaftConsensus::Update()
+  // in its critical section.
+  //
   // Lock ordering: update_lock_ must be acquired before lock_.
   std::unique_lock update_guard(update_lock_, std::defer_lock);
   if (PREDICT_TRUE(FLAGS_enable_leader_failure_detection)) {

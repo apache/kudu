@@ -144,6 +144,10 @@ class PeerMessageQueue {
     // it acked. Used for watermark movement.
     OpId last_received;
 
+    // The OpId of the last received but not necessarily persisted message
+    // by the peer.
+    std::optional<OpId> last_received_pending;
+
     // The last committed index this peer knows about.
     int64_t last_known_committed_index;
 
@@ -253,7 +257,14 @@ class PeerMessageQueue {
 
   // Return the last OpId in the log.
   // Note that this can move backwards after a truncation (TruncateOpsAfter).
+  //
+  // TODO(aserbin): rename into GetLastOpIdAppended() or GetLastOpIdAppendedToLog()?
   OpId GetLastOpIdInLog() const;
+
+  // Return the last OpId persisted in the log at the time of invocation.
+  // Similar to the return value of GetLastOpIdInLog(), it can move backwards
+  // after a truncation (TruncateOpsAfter).
+  OpId GetLastPersistedOpId() const;
 
   // Return the next OpId to be appended to the queue in the current term.
   OpId GetNextOpId() const;
@@ -423,6 +434,9 @@ class PeerMessageQueue {
     // The opid of the last operation appended to the queue.
     OpId last_appended;
 
+    // The opid of the last operation persisted in non-volatile storage.
+    OpId last_persisted;
+
     // The queue's owner current_term.
     // Set by the last appended operation.
     // If the queue owner's term is less than the term observed
@@ -538,6 +552,7 @@ class PeerMessageQueue {
 
   // Callback when a REPLICATE message has finished appending to the local log.
   void LocalPeerAppendFinished(const OpId& id,
+                               uint64_t log_truncation_count,
                                const StatusCallback& callback,
                                const Status& status);
 
@@ -590,6 +605,16 @@ class PeerMessageQueue {
   TimeManager* time_manager_;
 
   const bool* allow_status_msg_for_failed_peer_;
+
+  // The minimum index of operations that the very recent log truncations
+  // have happened at. It's updated in TruncateOpsAfter() and is cleared in
+  // LocalPeerAppendFinished(). Protected by queue_lock_.
+  std::optional<int64_t> log_truncated_after_idx_;
+
+  // Number of TruncateOpsAfter() calls on this object: it is used as a
+  // primitive versioning scheme when updating queue_state_.last_persisted
+  // in LocalPeerAppendFinished(). Protected by queue_lock_.
+  uint64_t log_truncation_cnt_;
 };
 
 // The interface between RaftConsensus and the PeerMessageQueue.

@@ -59,19 +59,22 @@
 #include "kudu/consensus/time_manager.h"
 #include "kudu/fs/fs_manager.h"
 #include "kudu/gutil/casts.h"
+#include "kudu/gutil/macros.h"
 #include "kudu/gutil/map-util.h"
 #include "kudu/gutil/ref_counted.h"
 #include "kudu/gutil/strings/strcat.h"
 #include "kudu/gutil/strings/substitute.h"
 #include "kudu/tablet/metadata.pb.h"
 #include "kudu/util/async_util.h"
+#include "kudu/util/condition_variable.h"
 #include "kudu/util/countdown_latch.h"
 #include "kudu/util/mem_tracker.h"
 #include "kudu/util/metrics.h"
 #include "kudu/util/monotime.h"
+#include "kudu/util/mutex.h"
 #include "kudu/util/pb_util.h"
-#include "kudu/util/status.h"
 #include "kudu/util/scoped_cleanup.h"
+#include "kudu/util/status.h"
 #include "kudu/util/status_callback.h"
 #include "kudu/util/test_macros.h"
 #include "kudu/util/test_util.h"
@@ -594,6 +597,35 @@ class RaftConsensusQuorumTest : public KuduTest {
     scoped_refptr<ConsensusMetadata> cmeta = ReadConsensusMetadataFromDisk(peer_index);
     ASSERT_EQ(term, cmeta->current_term());
     ASSERT_FALSE(cmeta->has_voted_for());
+  }
+
+  // Build an Update() request as if it were sent by 'leader' to 'follower'
+  // in term 'caller_term', carrying NO_OP ops of term 'ops_term' with indexes
+  // in the range ['first_idx', 'last_idx'].
+  ConsensusRequestPB MakeUpdateRequest(const shared_ptr<RaftConsensus>& follower,
+                                       const shared_ptr<RaftConsensus>& leader,
+                                       int64_t caller_term,
+                                       const OpId& preceding_id,
+                                       int64_t ops_term,
+                                       int64_t first_idx,
+                                       int64_t last_idx) {
+    ConsensusRequestPB req;
+    req.set_tablet_id(kTestTablet);
+    req.set_dest_uuid(follower->peer_uuid());
+    req.set_caller_uuid(leader->peer_uuid());
+    req.set_caller_term(caller_term);
+    *req.mutable_preceding_id() = preceding_id;
+    req.set_committed_index(0);
+    req.set_all_replicated_index(0);
+    req.set_last_idx_appended_to_leader(last_idx);
+    for (int64_t idx = first_idx; idx <= last_idx; ++idx) {
+      ReplicateMsg* replicate = req.add_ops();
+      *replicate->mutable_id() = MakeOpId(ops_term, idx);
+      replicate->set_timestamp(clock_.Now().ToUint64());
+      replicate->set_op_type(NO_OP);
+      replicate->mutable_noop_request();
+    }
+    return req;
   }
 
  protected:
@@ -1731,6 +1763,767 @@ TEST_F(RaftConsensusQuorumTest, FollowerCmetaFlushedExactlyOncePerTermAdvance) {
     ASSERT_EQ(last_op_id.term() + 2, cmeta->current_term())
         << "on-disk cmeta term must match the last seen one after cmeta flush";
   }
+}
+
+// WAL fault hooks to emulate a slow fsync: once armed, the next calls
+// to PostSync() block the WAL append thread until released.
+class BlockingSyncLogHooks final : public log::LogFaultHooks {
+ public:
+  BlockingSyncLogHooks()
+      : cond_(&lock_),
+        num_armed_(0),
+        num_blocked_(0),
+        num_released_(0),
+        release_all_(false) {
+  }
+
+  // Make the next 'num_syncs' calls to PostSync() block until released.
+  void Arm(int num_syncs = 1) {
+    std::lock_guard l(lock_);
+    num_armed_ += num_syncs;
+  }
+
+  // Returns 'true' if the WAL append thread is blocked in PostSync(), waiting
+  // for that to happen up to the specified timeout.
+  bool WaitForSyncBlocked(const MonoDelta& timeout) {
+    const auto deadline = MonoTime::Now() + timeout;
+    std::lock_guard l(lock_);
+    while (num_blocked_ <= num_released_) {
+      if (!cond_.WaitUntil(deadline)) {
+        return num_blocked_ > num_released_;
+      }
+    }
+    return true;
+  }
+
+  // Unblock the earliest of the currently blocked calls to PostSync().
+  void Release() {
+    std::lock_guard l(lock_);
+    CHECK_GT(num_blocked_, num_released_);
+    ++num_released_;
+    cond_.Broadcast();  // notify on num_released_ update
+  }
+
+  // Unblock all the blocked calls to PostSync() and make sure no further
+  // calls to PostSync() block, regardless of prior calls to Arm().
+  void ReleaseAll() {
+    std::lock_guard l(lock_);
+    release_all_ = true;
+    cond_.Broadcast();  // notify on release_all_ change
+  }
+
+  Status PostSync() override {
+    std::lock_guard l(lock_);
+    if (release_all_ || num_armed_ == 0) {
+      return Status::OK();
+    }
+    --num_armed_;
+    const auto ticket = ++num_blocked_;
+    cond_.Broadcast();  // notify on num_blocked_ update
+    while (!release_all_ && num_released_ < ticket) {
+      cond_.Wait();
+    }
+    return Status::OK();
+  }
+
+ private:
+  Mutex lock_;
+  ConditionVariable cond_;
+  int num_armed_;
+  int num_blocked_;
+  int num_released_;
+  bool release_all_;
+
+  DISALLOW_COPY_AND_ASSIGN(BlockingSyncLogHooks);
+};
+
+// Run RaftConsensus::Update() for the specified request in a separate thread.
+// If the thread hasn't been joined by Wait(), the destructor unblocks all
+// the WAL syncs blocked by 'hooks' and joins the thread.
+class AsyncUpdate final {
+ public:
+  AsyncUpdate(RaftConsensus* consensus,
+              ConsensusRequestPB request,
+              BlockingSyncLogHooks* hooks)
+      : request_(std::move(request)),
+        hooks_(hooks),
+        done_(1),
+        status_(Status::IllegalState("Update() hasn't completed")),
+        thread_([this, consensus] {
+          status_ = consensus->Update(&request_, &response_);
+          done_.CountDown();
+        }) {
+  }
+
+  ~AsyncUpdate() {
+    if (thread_.joinable()) {
+      hooks_->ReleaseAll();
+      thread_.join();
+    }
+  }
+
+  // Returns 'true' if Update() has completed within the specified timeout,
+  // joining the thread in such case.
+  bool Wait(const MonoDelta& timeout) {
+    if (!done_.WaitFor(timeout)) {
+      return false;
+    }
+    thread_.join();
+    return true;
+  }
+
+  const Status& status() const { return status_; }
+  const ConsensusResponsePB& response() const { return response_; }
+
+ private:
+  const ConsensusRequestPB request_;
+  ConsensusResponsePB response_;
+  BlockingSyncLogHooks* hooks_;
+  CountDownLatch done_;
+  Status status_;
+  thread thread_;
+
+  DISALLOW_COPY_AND_ASSIGN(AsyncUpdate);
+};
+
+// Verify that a follower doesn't report as received the ops which haven't yet
+// been persisted in its WAL. The scenario is as follows:
+//   1. Request A carries ops 10-20. These are appended to the follower's queue,
+//      so the last appended OpId becomes 20, and 'update_lock_' is released
+//      while A is waiting for a slow WAL fsync.
+//   2. Request B arrives: the leader's RPC timed out and it retries with the
+//      very same request. All of B's ops are deduplicated, so there is nothing
+//      to append and nothing to wait for.
+//   3. The 'last_received' field in B's response must be set to the OpId
+//      already persisted in the WAL (i.e. 9), not to the OpId of the last op
+//      appended to the queue (i.e. 20), because ops 10-20 aren't durable yet.
+TEST_F(RaftConsensusQuorumTest, DuplicateUpdateWhileWalSyncPending) {
+  constexpr int kNumReplicas = 3;
+  constexpr int kFollowerIdx = 0;
+  constexpr int kLeaderIdx = 2;
+  constexpr int64_t kTerm = 1;
+  constexpr int64_t kLastPersistedIdx = 9;
+  constexpr int64_t kLastPendingIdx = 20;
+
+  // No leader is elected: the requests to the follower are crafted below
+  // as if they were sent by the leader at index 'kLeaderIdx'.
+  ASSERT_OK(BuildConfig(kNumReplicas));
+
+  // The hooks must be set before the WAL append thread becomes active.
+  auto hooks = std::make_shared<BlockingSyncLogHooks>();
+  logs_[kFollowerIdx]->SetLogFaultHooksForTests(hooks);
+  ASSERT_OK(StartPeers());
+
+  shared_ptr<RaftConsensus> follower;
+  ASSERT_OK(peers_->GetPeerByIdx(kFollowerIdx, &follower));
+  shared_ptr<RaftConsensus> leader;
+  ASSERT_OK(peers_->GetPeerByIdx(kLeaderIdx, &leader));
+
+  const auto make_request = [&](int64_t first_idx, int64_t last_idx) {
+    return MakeUpdateRequest(
+        follower, leader, kTerm,
+        first_idx == 1 ? MinimumOpId() : MakeOpId(kTerm, first_idx - 1),
+        kTerm, first_idx, last_idx);
+  };
+
+  // Have ops 1-9 persisted in the follower's WAL.
+  {
+    const auto req = make_request(1, kLastPersistedIdx);
+    ConsensusResponsePB resp;
+    ASSERT_OK(follower->Update(&req, &resp));
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kTerm, kLastPersistedIdx), resp.status().last_received());
+  }
+
+  // Send request A with ops 10-20, making the WAL fsync for those ops stall.
+  hooks->Arm();
+  const auto req = make_request(kLastPersistedIdx + 1, kLastPendingIdx);
+  ConsensusResponsePB resp_a;
+  Status status_a = Status::IllegalState("");
+  thread thread_a([&] {
+    status_a = follower->Update(&req, &resp_a);
+  });
+  auto thread_a_cleanup = MakeScopedCleanup([&] {
+    hooks->ReleaseAll();
+    thread_a.join();
+  });
+
+  ASSERT_TRUE(hooks->WaitForSyncBlocked(MonoDelta::FromSeconds(60)))
+      << "timed out waiting for the WAL append thread to block in PostSync()";
+
+  // Ops 10-20 have been appended, but they aren't persisted yet.
+  const auto last_received = follower->GetLastOpId(RECEIVED_OPID);
+  ASSERT_TRUE(last_received.has_value());
+  ASSERT_EQ(MakeOpId(kTerm, kLastPendingIdx), *last_received);
+
+  // Request B, a retry of request A, arrives while A is still waiting
+  // on the WAL fsync. It's run in a separate thread to fail the scenario
+  // instead of hanging if the WAL sync were to block B as well.
+  ConsensusResponsePB resp_b;
+  Status status_b = Status::IllegalState("");
+  CountDownLatch b_done(1);
+  thread thread_b([&] {
+    status_b = follower->Update(&req, &resp_b);
+    b_done.CountDown();
+  });
+  auto thread_b_cleanup = MakeScopedCleanup([&] {
+    hooks->ReleaseAll();
+    thread_b.join();
+  });
+  ASSERT_TRUE(b_done.WaitFor(MonoDelta::FromSeconds(60)))
+      << "request B is blocked while request A is waiting on WAL sync";
+  thread_b_cleanup.cancel();
+  thread_b.join();
+
+  ASSERT_OK(status_b);
+  ASSERT_FALSE(resp_b.status().has_error()) << SecureShortDebugString(resp_b);
+  // Ops 10-20 are not yet durable, and the follower must not report them
+  // as received.
+  ASSERT_EQ(MakeOpId(kTerm, kLastPersistedIdx), resp_b.status().last_received())
+      << SecureShortDebugString(resp_b);
+
+  // Let request A complete: now all its ops are persisted.
+  thread_a_cleanup.run();
+  ASSERT_OK(status_a);
+  ASSERT_FALSE(resp_a.status().has_error()) << SecureShortDebugString(resp_a);
+  ASSERT_EQ(MakeOpId(kTerm, kLastPendingIdx), resp_a.status().last_received());
+
+  // Once ops 10-20 are persisted, a duplicate of request A reports them
+  // as received.
+  {
+    ConsensusResponsePB resp;
+    ASSERT_OK(follower->Update(&req, &resp));
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kTerm, kLastPendingIdx), resp.status().last_received());
+  }
+}
+
+// Verify when a follower populates ConsensusStatusPB::last_received_pending
+// in its responses. It's should be done only when the response is sent over
+// the fast path while there are operations appended to the queue
+// but not persisted in the WAL yet.
+//   1. Ops 1-9 are persisted: no 'last_received_pending' in the response.
+//   2. Request A with ops 10-20 is stuck on WAL fsync. Request B
+//      (a duplicate of A) gets a response with 'last_received' = 9 and
+//      'last_received_pending' = 20.
+//   3. Once A completes, neither its response nor the response to yet another
+//      duplicate carries 'last_received_pending'.
+TEST_F(RaftConsensusQuorumTest, LastReceivedPendingInResponse) {
+  constexpr int kNumReplicas = 3;
+  constexpr int kFollowerIdx = 0;
+  constexpr int kLeaderIdx = 2;
+  constexpr int64_t kTerm = 1;
+  constexpr int64_t kLastPersistedIdx = 9;
+  constexpr int64_t kLastPendingIdx = 20;
+
+  ASSERT_OK(BuildConfig(kNumReplicas));
+
+  auto hooks = std::make_shared<BlockingSyncLogHooks>();
+  logs_[kFollowerIdx]->SetLogFaultHooksForTests(hooks);
+  ASSERT_OK(StartPeers());
+
+  shared_ptr<RaftConsensus> follower;
+  ASSERT_OK(peers_->GetPeerByIdx(kFollowerIdx, &follower));
+  shared_ptr<RaftConsensus> leader;
+  ASSERT_OK(peers_->GetPeerByIdx(kLeaderIdx, &leader));
+
+  const auto make_request = [&](int64_t first_idx, int64_t last_idx) {
+    return MakeUpdateRequest(
+        follower, leader, kTerm,
+        first_idx == 1 ? MinimumOpId() : MakeOpId(kTerm, first_idx - 1),
+        kTerm, first_idx, last_idx);
+  };
+
+  // Nothing is pending once ops 1-9 are persisted.
+  {
+    const auto req = make_request(1, kLastPersistedIdx);
+    ConsensusResponsePB resp;
+    ASSERT_OK(follower->Update(&req, &resp));
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kTerm, kLastPersistedIdx), resp.status().last_received());
+    ASSERT_FALSE(resp.status().has_last_received_pending())
+        << SecureShortDebugString(resp);
+
+    // A duplicate request goes over the fast path, but still there is nothing
+    // pending in the WAL.
+    ConsensusResponsePB resp_dup;
+    ASSERT_OK(follower->Update(&req, &resp_dup));
+    ASSERT_FALSE(resp_dup.status().has_error()) << SecureShortDebugString(resp_dup);
+    ASSERT_EQ(MakeOpId(kTerm, kLastPersistedIdx), resp_dup.status().last_received());
+    ASSERT_FALSE(resp_dup.status().has_last_received_pending())
+        << SecureShortDebugString(resp_dup);
+  }
+
+  // Send request A with ops 10-20, making the WAL fsync for those ops stall.
+  hooks->Arm();
+  const auto req = make_request(kLastPersistedIdx + 1, kLastPendingIdx);
+  ConsensusResponsePB resp_a;
+  Status status_a = Status::IllegalState("");
+  thread thread_a([&] {
+    status_a = follower->Update(&req, &resp_a);
+  });
+  auto thread_a_cleanup = MakeScopedCleanup([&] {
+    hooks->ReleaseAll();
+    thread_a.join();
+  });
+  ASSERT_TRUE(hooks->WaitForSyncBlocked(MonoDelta::FromSeconds(60)))
+      << "timed out waiting for the WAL append thread to block in PostSync()";
+
+  // Request B, a duplicate of A, must get the pending OpId in its response.
+  ConsensusResponsePB resp_b;
+  Status status_b = Status::IllegalState("");
+  CountDownLatch b_done(1);
+  thread thread_b([&] {
+    status_b = follower->Update(&req, &resp_b);
+    b_done.CountDown();
+  });
+  auto thread_b_cleanup = MakeScopedCleanup([&] {
+    hooks->ReleaseAll();
+    thread_b.join();
+  });
+  ASSERT_TRUE(b_done.WaitFor(MonoDelta::FromSeconds(60)))
+      << "request B is blocked while request A is waiting on WAL sync";
+  thread_b_cleanup.cancel();
+  thread_b.join();
+
+  ASSERT_OK(status_b);
+  ASSERT_FALSE(resp_b.status().has_error()) << SecureShortDebugString(resp_b);
+  ASSERT_EQ(MakeOpId(kTerm, kLastPersistedIdx), resp_b.status().last_received())
+      << SecureShortDebugString(resp_b);
+  ASSERT_TRUE(resp_b.status().has_last_received_pending())
+      << SecureShortDebugString(resp_b);
+  ASSERT_EQ(MakeOpId(kTerm, kLastPendingIdx), resp_b.status().last_received_pending())
+      << SecureShortDebugString(resp_b);
+
+  // Let request A complete. Its response is not on the fast path, so there is
+  // no pending OpId in it.
+  thread_a_cleanup.run();
+  ASSERT_OK(status_a);
+  ASSERT_FALSE(resp_a.status().has_error()) << SecureShortDebugString(resp_a);
+  ASSERT_EQ(MakeOpId(kTerm, kLastPendingIdx), resp_a.status().last_received());
+  ASSERT_FALSE(resp_a.status().has_last_received_pending())
+      << SecureShortDebugString(resp_a);
+
+  // Everything is persisted now: a duplicate gets no pending OpId.
+  {
+    ConsensusResponsePB resp;
+    ASSERT_OK(follower->Update(&req, &resp));
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kTerm, kLastPendingIdx), resp.status().last_received());
+    ASSERT_FALSE(resp.status().has_last_received_pending())
+        << SecureShortDebugString(resp);
+  }
+}
+
+// Verify that a follower doesn't report as persisted the ops which have been
+// truncated from its log while their WAL sync was pending. The scenario is:
+//   1. Ops 1.1-1.9 are persisted in the follower's WAL.
+//   2. Request A from the term-1 leader carries ops 1.10-1.20, and the WAL
+//      sync for those stalls.
+//   3. Request C from the term-2 leader carries ops 2.16-2.18 with preceding
+//      OpId 1.15: the follower truncates its log after index 15, appends
+//      ops 2.16-2.18, and the WAL sync for those stalls as well.
+//   4. The WAL sync for A completes: ops 1.10-1.20 are now on disk, but
+//      ops 1.16-1.20 are no longer in the log.
+//   5. Request D, a retry of C, arrives while C is still waiting on the WAL
+//      sync. All of D's ops are deduplicated, so there is nothing to wait for.
+//      D's response must report neither 1.20 (truncated) nor 2.18 (not yet
+//      persisted) as received, and it must not report any OpId as received
+//      from the current leader.
+TEST_F(RaftConsensusQuorumTest, TruncationWhileWalSyncPending) {
+  constexpr int kNumReplicas = 3;
+  constexpr int kFollowerIdx = 0;
+  constexpr int kNewLeaderIdx = 1;
+  constexpr int kOldLeaderIdx = 2;
+  constexpr int64_t kOldTerm = 1;
+  constexpr int64_t kNewTerm = 2;
+  constexpr int64_t kLastPersistedIdx = 9;
+  constexpr int64_t kTruncateAfterIdx = 15;
+  constexpr int64_t kLastPendingIdx = 20;
+  constexpr int64_t kNewLeaderLastIdx = 18;
+  const auto kTimeout = MonoDelta::FromSeconds(60);
+
+  // No leader is elected: the requests to the follower are crafted below
+  // as if they were sent by the leaders at indexes 'kOldLeaderIdx'
+  // and 'kNewLeaderIdx'.
+  ASSERT_OK(BuildConfig(kNumReplicas));
+
+  // The hooks must be set before the WAL append thread becomes active.
+  auto hooks = std::make_shared<BlockingSyncLogHooks>();
+  logs_[kFollowerIdx]->SetLogFaultHooksForTests(hooks);
+  SCOPED_CLEANUP({
+    hooks->ReleaseAll();
+  });
+  ASSERT_OK(StartPeers());
+
+  shared_ptr<RaftConsensus> follower;
+  ASSERT_OK(peers_->GetPeerByIdx(kFollowerIdx, &follower));
+  shared_ptr<RaftConsensus> old_leader;
+  ASSERT_OK(peers_->GetPeerByIdx(kOldLeaderIdx, &old_leader));
+  shared_ptr<RaftConsensus> new_leader;
+  ASSERT_OK(peers_->GetPeerByIdx(kNewLeaderIdx, &new_leader));
+
+  // Have ops 1.1-1.9 persisted in the follower's WAL.
+  {
+    const auto req = MakeUpdateRequest(
+        follower, old_leader, kOldTerm, MinimumOpId(),
+        kOldTerm, 1, kLastPersistedIdx);
+    ConsensusResponsePB resp;
+    ASSERT_OK(follower->Update(&req, &resp));
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kOldTerm, kLastPersistedIdx),
+              resp.status().last_received());
+  }
+
+  // Make the WAL syncs for both request A and request C stall.
+  hooks->Arm(2);
+  AsyncUpdate update_a(
+      follower.get(),
+      MakeUpdateRequest(follower, old_leader, kOldTerm,
+                        MakeOpId(kOldTerm, kLastPersistedIdx),
+                        kOldTerm, kLastPersistedIdx + 1, kLastPendingIdx),
+      hooks.get());
+  ASSERT_TRUE(hooks->WaitForSyncBlocked(kTimeout))
+      << "timed out waiting for the WAL sync for request A to block";
+
+  const auto req_c = MakeUpdateRequest(
+      follower, new_leader, kNewTerm, MakeOpId(kOldTerm, kTruncateAfterIdx),
+      kNewTerm, kTruncateAfterIdx + 1, kNewLeaderLastIdx);
+  AsyncUpdate update_c(follower.get(), req_c, hooks.get());
+  // Wait for request C to truncate the log and append its ops.
+  ASSERT_EVENTUALLY([&] {
+    const auto last_received = follower->GetLastOpId(RECEIVED_OPID);
+    ASSERT_TRUE(last_received.has_value());
+    ASSERT_EQ(MakeOpId(kNewTerm, kNewLeaderLastIdx), *last_received);
+  });
+
+  // A retry of request C while the WAL syncs for both A and C are pending:
+  // only ops 1.1-1.9 are persisted at this point.
+  {
+    AsyncUpdate update_d(follower.get(), req_c, hooks.get());
+    ASSERT_TRUE(update_d.Wait(kTimeout))
+        << "request D is blocked while waiting on WAL sync";
+    ASSERT_OK(update_d.status());
+    const auto& resp = update_d.response();
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kOldTerm, kLastPersistedIdx),
+              resp.status().last_received())
+        << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kOldTerm, kLastPersistedIdx),
+              resp.status().last_received_current_leader())
+        << SecureShortDebugString(resp);
+  }
+
+  // Let the WAL sync for request A complete. The WAL append thread then runs
+  // the completion callback for A's ops and blocks on the WAL sync for C's ops.
+  hooks->Release();
+  ASSERT_TRUE(hooks->WaitForSyncBlocked(kTimeout))
+      << "timed out waiting for the WAL sync for request C to block";
+  ASSERT_TRUE(update_a.Wait(kTimeout));
+  ASSERT_OK(update_a.status());
+
+  // Ops 1.16-1.20 are now on disk, but they have been truncated from the log,
+  // while ops 2.16-2.18 aren't yet persisted. The OpId reported as received
+  // must be in the part of the log that survived the truncation.
+  {
+    AsyncUpdate update_d(follower.get(), req_c, hooks.get());
+    ASSERT_TRUE(update_d.Wait(kTimeout))
+        << "request D is blocked while waiting on WAL sync";
+    ASSERT_OK(update_d.status());
+    const auto& resp = update_d.response();
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    const auto& last_received = resp.status().last_received();
+    ASSERT_EQ(kOldTerm, last_received.term()) << SecureShortDebugString(resp);
+    ASSERT_GE(last_received.index(), kLastPersistedIdx)
+        << SecureShortDebugString(resp);
+    ASSERT_LE(last_received.index(), kTruncateAfterIdx)
+        << SecureShortDebugString(resp);
+    ASSERT_EQ(last_received, resp.status().last_received_current_leader())
+        << SecureShortDebugString(resp);
+  }
+
+  // Let the WAL sync for request C complete.
+  hooks->Release();
+  ASSERT_TRUE(update_c.Wait(kTimeout));
+  ASSERT_OK(update_c.status());
+  {
+    const auto& resp = update_c.response();
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kNewTerm, kNewLeaderLastIdx),
+              resp.status().last_received());
+    ASSERT_EQ(MakeOpId(kNewTerm, kNewLeaderLastIdx),
+              resp.status().last_received_current_leader());
+  }
+
+  // Once ops 2.16-2.18 are persisted, a retry of request C reports them
+  // as received.
+  {
+    ConsensusResponsePB resp;
+    ASSERT_OK(follower->Update(&req_c, &resp));
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kNewTerm, kNewLeaderLastIdx),
+              resp.status().last_received());
+    ASSERT_EQ(MakeOpId(kNewTerm, kNewLeaderLastIdx),
+              resp.status().last_received_current_leader());
+  }
+}
+
+// Verify that the follower accounts for the ops persisted in its WAL when
+// a log truncation happens while the WAL sync for those ops is pending, but
+// the ops themselves are not truncated. The scenario is:
+//   1. Ops 1.1-1.9 are persisted in the follower's WAL.
+//   2. Request A from the term-1 leader carries ops 1.10-1.15, and the WAL
+//      sync for those stalls.
+//   3. Request B from the term-1 leader carries ops 1.16-1.20, and those are
+//      appended to the log while the WAL sync for A is still pending.
+//   4. Request C from the term-2 leader carries ops 2.16-2.18 with preceding
+//      OpId 1.15: the follower truncates its log after index 15 and appends
+//      ops 2.16-2.18. The WAL sync for B's and C's ops stalls.
+//   5. The WAL sync for A completes: ops 1.10-1.15 are now on disk, and they
+//      have survived the truncation.
+//   6. Request D, a retry of C, arrives while C is still waiting on the WAL
+//      sync. D's response must report 1.15 as received.
+TEST_F(RaftConsensusQuorumTest, PartialTruncationWhileWalSyncPending) {
+  constexpr int kNumReplicas = 3;
+  constexpr int kFollowerIdx = 0;
+  constexpr int kNewLeaderIdx = 1;
+  constexpr int kOldLeaderIdx = 2;
+  constexpr int64_t kOldTerm = 1;
+  constexpr int64_t kNewTerm = 2;
+  constexpr int64_t kLastPersistedIdx = 9;
+  constexpr int64_t kTruncateAfterIdx = 15;
+  constexpr int64_t kLastPendingIdx = 20;
+  constexpr int64_t kNewLeaderLastIdx = 18;
+  const auto kTimeout = MonoDelta::FromSeconds(60);
+
+  // No leader is elected: the requests to the follower are crafted below
+  // as if they were sent by the leaders at indexes 'kOldLeaderIdx'
+  // and 'kNewLeaderIdx'.
+  ASSERT_OK(BuildConfig(kNumReplicas));
+
+  // The hooks must be set before the WAL append thread becomes active.
+  auto hooks = std::make_shared<BlockingSyncLogHooks>();
+  logs_[kFollowerIdx]->SetLogFaultHooksForTests(hooks);
+  SCOPED_CLEANUP({
+    hooks->ReleaseAll();
+  });
+  ASSERT_OK(StartPeers());
+
+  shared_ptr<RaftConsensus> follower;
+  ASSERT_OK(peers_->GetPeerByIdx(kFollowerIdx, &follower));
+  shared_ptr<RaftConsensus> old_leader;
+  ASSERT_OK(peers_->GetPeerByIdx(kOldLeaderIdx, &old_leader));
+  shared_ptr<RaftConsensus> new_leader;
+  ASSERT_OK(peers_->GetPeerByIdx(kNewLeaderIdx, &new_leader));
+
+  // Have ops 1.1-1.9 persisted in the follower's WAL.
+  {
+    const auto req = MakeUpdateRequest(
+        follower, old_leader, kOldTerm, MinimumOpId(),
+        kOldTerm, 1, kLastPersistedIdx);
+    ConsensusResponsePB resp;
+    ASSERT_OK(follower->Update(&req, &resp));
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kOldTerm, kLastPersistedIdx),
+              resp.status().last_received());
+  }
+
+  // Make the WAL sync for request A and the next WAL sync stall.
+  hooks->Arm(2);
+  AsyncUpdate update_a(
+      follower.get(),
+      MakeUpdateRequest(follower, old_leader, kOldTerm,
+                        MakeOpId(kOldTerm, kLastPersistedIdx),
+                        kOldTerm, kLastPersistedIdx + 1, kTruncateAfterIdx),
+      hooks.get());
+  ASSERT_TRUE(hooks->WaitForSyncBlocked(kTimeout))
+      << "timed out waiting for the WAL sync for request A to block";
+
+  AsyncUpdate update_b(
+      follower.get(),
+      MakeUpdateRequest(follower, old_leader, kOldTerm,
+                        MakeOpId(kOldTerm, kTruncateAfterIdx),
+                        kOldTerm, kTruncateAfterIdx + 1, kLastPendingIdx),
+      hooks.get());
+  ASSERT_EVENTUALLY([&] {
+    const auto last_received = follower->GetLastOpId(RECEIVED_OPID);
+    ASSERT_TRUE(last_received.has_value());
+    ASSERT_EQ(MakeOpId(kOldTerm, kLastPendingIdx), *last_received);
+  });
+
+  const auto req_c = MakeUpdateRequest(
+      follower, new_leader, kNewTerm, MakeOpId(kOldTerm, kTruncateAfterIdx),
+      kNewTerm, kTruncateAfterIdx + 1, kNewLeaderLastIdx);
+  AsyncUpdate update_c(follower.get(), req_c, hooks.get());
+  ASSERT_EVENTUALLY([&] {
+    const auto last_received = follower->GetLastOpId(RECEIVED_OPID);
+    ASSERT_TRUE(last_received.has_value());
+    ASSERT_EQ(MakeOpId(kNewTerm, kNewLeaderLastIdx), *last_received);
+  });
+
+  // Let the WAL sync for request A complete. The WAL append thread then runs
+  // the completion callback for A's ops and blocks on the WAL sync for
+  // the ops of B and C.
+  hooks->Release();
+  ASSERT_TRUE(hooks->WaitForSyncBlocked(kTimeout))
+      << "timed out waiting for the next WAL sync to block";
+  ASSERT_TRUE(update_a.Wait(kTimeout));
+  ASSERT_OK(update_a.status());
+
+  // Ops 1.10-1.15 are persisted and survived the truncation, while ops
+  // 1.16-1.20 are truncated and ops 2.16-2.18 aren't yet persisted.
+  {
+    AsyncUpdate update_d(follower.get(), req_c, hooks.get());
+    ASSERT_TRUE(update_d.Wait(kTimeout))
+        << "request D is blocked while waiting on WAL sync";
+    ASSERT_OK(update_d.status());
+    const auto& resp = update_d.response();
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kOldTerm, kTruncateAfterIdx),
+              resp.status().last_received());
+    ASSERT_EQ(MakeOpId(kOldTerm, kTruncateAfterIdx),
+              resp.status().last_received_current_leader());
+  }
+
+  // Let the WAL sync for the ops of B and C complete.
+  hooks->Release();
+  ASSERT_TRUE(update_b.Wait(kTimeout));
+  ASSERT_OK(update_b.status());
+  ASSERT_TRUE(update_c.Wait(kTimeout));
+  ASSERT_OK(update_c.status());
+  {
+    const auto& resp = update_c.response();
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kNewTerm, kNewLeaderLastIdx),
+              resp.status().last_received());
+  }
+
+  // Once ops 2.16-2.18 are persisted, a retry of request C reports them
+  // as received.
+  {
+    ConsensusResponsePB resp;
+    ASSERT_OK(follower->Update(&req_c, &resp));
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kNewTerm, kNewLeaderLastIdx),
+              resp.status().last_received());
+    ASSERT_EQ(MakeOpId(kNewTerm, kNewLeaderLastIdx),
+              resp.status().last_received_current_leader());
+  }
+}
+
+// While flushing recently appended operations into the WAL and blocked on the
+// file system I/O calls, RequestVote() must not wait on the WAL or hold
+// update_lock_ across the sync. It should return promptly in both cases:
+//   * with ignore_live_leader unset, the replica withholds votes after
+//     accepting an Update() from the leader (LEADER_IS_ALIVE)
+//   * with ignore_live_leader set, the replica compares against the last
+//     appended OpId (1.10, not yet durable) and denies a candidate at 1.9
+//     (LAST_OPID_TOO_OLD)
+TEST_F(RaftConsensusQuorumTest, RequestVoteWhileWalSyncPending) {
+  constexpr int kNumReplicas = 3;
+  constexpr int kFollowerIdx = 0;
+  constexpr int kLeaderIdx = 2;
+  constexpr int64_t kTerm = 1;
+  constexpr int64_t kLastPersistedIdx = 9;
+  constexpr int64_t kLastPendingIdx = 10;
+  constexpr int64_t kCandidateTerm = kTerm + 1;
+
+  ASSERT_OK(BuildConfig(kNumReplicas));
+
+  auto hooks = std::make_shared<BlockingSyncLogHooks>();
+  logs_[kFollowerIdx]->SetLogFaultHooksForTests(hooks);
+  ASSERT_OK(StartPeers());
+
+  shared_ptr<RaftConsensus> follower;
+  ASSERT_OK(peers_->GetPeerByIdx(kFollowerIdx, &follower));
+  shared_ptr<RaftConsensus> leader;
+  ASSERT_OK(peers_->GetPeerByIdx(kLeaderIdx, &leader));
+
+  const auto make_request = [&](int64_t first_idx, int64_t last_idx) {
+    return MakeUpdateRequest(
+        follower, leader, kTerm,
+        first_idx == 1 ? MinimumOpId() : MakeOpId(kTerm, first_idx - 1),
+        kTerm, first_idx, last_idx);
+  };
+
+  // Have ops 1.1-1.9 persisted in the follower's WAL.
+  {
+    const auto req = make_request(1, kLastPersistedIdx);
+    ConsensusResponsePB resp;
+    ASSERT_OK(follower->Update(&req, &resp));
+    ASSERT_FALSE(resp.status().has_error()) << SecureShortDebugString(resp);
+    ASSERT_EQ(MakeOpId(kTerm, kLastPersistedIdx), resp.status().last_received());
+  }
+
+  // Append op 1.10 and block the WAL fsync.
+  hooks->Arm();
+  const auto req = make_request(kLastPendingIdx, kLastPendingIdx);
+  ConsensusResponsePB update_resp;
+  Status update_status = Status::IllegalState("");
+  thread update_thread([&] {
+    update_status = follower->Update(&req, &update_resp);
+  });
+  auto update_thread_cleanup = MakeScopedCleanup([&] {
+    hooks->ReleaseAll();
+    update_thread.join();
+  });
+
+  ASSERT_TRUE(hooks->WaitForSyncBlocked(MonoDelta::FromSeconds(60)))
+      << "timed out waiting for the WAL append thread to block in PostSync()";
+
+  const auto last_appended = follower->GetLastOpId(RECEIVED_OPID);
+  ASSERT_TRUE(last_appended.has_value());
+  ASSERT_EQ(MakeOpId(kTerm, kLastPendingIdx), *last_appended);
+
+  const auto last_persisted = follower->queue_->GetLastPersistedOpId();
+  ASSERT_EQ(MakeOpId(kTerm, kLastPersistedIdx), last_persisted);
+
+  const auto issue_request_vote = [&](bool ignore_live_leader,
+                                      ConsensusErrorPB::Code expected_code) {
+    VoteRequestPB vote_req;
+    vote_req.set_tablet_id(kTestTablet);
+    vote_req.set_candidate_uuid(leader->peer_uuid());
+    vote_req.set_candidate_term(kCandidateTerm);
+    vote_req.set_ignore_live_leader(ignore_live_leader);
+    vote_req.mutable_candidate_status()->mutable_last_received()->CopyFrom(
+        MakeOpId(kTerm, kLastPersistedIdx));
+
+    VoteResponsePB vote_resp;
+    Status vote_status = Status::IllegalState("");
+    CountDownLatch vote_done(1);
+    thread vote_thread([&] {
+      vote_status = follower->RequestVote(
+          &vote_req,
+          TabletVotingState(nullopt, tablet::TABLET_DATA_READY),
+          &vote_resp);
+      vote_done.CountDown();
+    });
+    SCOPED_CLEANUP({
+      vote_thread.join();
+    });
+    ASSERT_TRUE(vote_done.WaitFor(MonoDelta::FromSeconds(60)))
+        << "RequestVote blocked while WAL sync is pending "
+        << "(ignore_live_leader=" << ignore_live_leader << ")";
+
+    ASSERT_OK(vote_status);
+    ASSERT_FALSE(vote_resp.vote_granted());
+    ASSERT_TRUE(vote_resp.has_consensus_error());
+    ASSERT_EQ(expected_code, vote_resp.consensus_error().code());
+    if (expected_code == ConsensusErrorPB::LAST_OPID_TOO_OLD) {
+      ASSERT_EQ(kCandidateTerm, vote_resp.responder_term());
+    }
+  };
+
+  NO_FATALS(issue_request_vote(/*ignore_live_leader=*/false,
+                               ConsensusErrorPB::LEADER_IS_ALIVE));
+  NO_FATALS(issue_request_vote(/*ignore_live_leader=*/true,
+                               ConsensusErrorPB::LAST_OPID_TOO_OLD));
+
+  update_thread_cleanup.run();
+  ASSERT_OK(update_status);
+  ASSERT_FALSE(update_resp.status().has_error())
+      << SecureShortDebugString(update_resp);
+  ASSERT_EQ(MakeOpId(kTerm, kLastPendingIdx), update_resp.status().last_received());
 }
 
 }  // namespace consensus

@@ -25,6 +25,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -1201,6 +1202,82 @@ TEST_F(ConsensusQueueTest, ClearLogCacheWhileClosing) {
   queue_->Close();
 
   ASSERT_EQ(0, queue_->log_cache_.BytesUsed());
+}
+
+// Verify that the queue doesn't ask for sending a follow-up request right away
+// when a peer's response contains ConsensusStatusPB::last_received_pending
+// field and there is nothing beyond that OpId to send to the peer. The peer
+// reports the operations in flight to its WAL via that field, and re-sending
+// them would just flood the peer with duplicate operations.
+TEST_F(ConsensusQueueTest, PostponeFollowUpRequestOnPendingOps) {
+  constexpr int kNumOps = 9;
+  queue_->SetLeaderMode(kMinimumOpIdIndex, kMinimumTerm, BuildRaftConfigPBForTests(3));
+
+  ConsensusRequestPB request;
+  ConsensusResponsePB response;
+  {
+    bool send_more_immediately = false;
+    UpdatePeerWatermarkToOp(
+        &request, &response, MinimumOpId(), MinimumOpId(), &send_more_immediately);
+    ASSERT_TRUE(send_more_immediately);
+  }
+
+  // Append the operations after the peer is tracked.
+  AppendReplicateMessagesToQueue(queue_.get(), clock_.get(), 1, kNumOps);
+
+  SCOPED_CLEANUP({
+    // Extract the ops from the request to avoid double free.
+    request.mutable_ops()->UnsafeArenaExtractSubrange(0, request.ops_size(), nullptr);
+  });
+
+  vector<ReplicateRefPtr> refs;
+  bool needs_tablet_copy;
+  ASSERT_OK(queue_->RequestForPeer(kPeerUuid, &request, &refs, &needs_tablet_copy));
+  ASSERT_FALSE(needs_tablet_copy);
+  ASSERT_EQ(kNumOps, request.ops_size());
+  const OpId last_persisted = request.ops(2).id();
+  const OpId last_in_log = request.ops(kNumOps - 1).id();
+  ASSERT_EQ(3, last_persisted.index());
+  ASSERT_EQ(kNumOps, last_in_log.index());
+
+  // The peer persisted only the first three operations, but it has already
+  // received all of them and is in the process of writing the rest into its
+  // WAL: the leader has nothing more to offer, so it should hold off.
+  response.mutable_status()->Clear();
+  response.set_responder_uuid(kPeerUuid);
+  SetLastReceivedAndLastCommitted(&response, last_persisted, /*last_committed_idx=*/0);
+  *response.mutable_status()->mutable_last_received_pending() = last_in_log;
+  ASSERT_FALSE(queue_->ResponseFromPeer(kPeerUuid, response));
+  {
+    const auto peer = queue_->GetTrackedPeerForTests(kPeerUuid);
+    ASSERT_EQ(last_persisted.index(), peer.last_received.index());
+    ASSERT_TRUE(peer.last_received_pending.has_value());
+    ASSERT_EQ(last_in_log.index(), peer.last_received_pending->index());
+  }
+
+  // Same response, but without the 'last_received_pending' field: the leader
+  // should send the operations following 'last_received' right away.
+  response.mutable_status()->Clear();
+  SetLastReceivedAndLastCommitted(&response, last_persisted, /*last_committed_idx=*/0);
+  ASSERT_TRUE(queue_->ResponseFromPeer(kPeerUuid, response));
+  {
+    const auto peer = queue_->GetTrackedPeerForTests(kPeerUuid);
+    ASSERT_FALSE(peer.last_received_pending.has_value());
+  }
+
+  // Even if the pending operations don't cover everything the leader has,
+  // the leader should not proceed with sending the rest of the operations
+  // if response contained 'last_received_pending'.
+  response.mutable_status()->Clear();
+  SetLastReceivedAndLastCommitted(&response, last_persisted, /*last_committed_idx=*/0);
+  *response.mutable_status()->mutable_last_received_pending() = request.ops(4).id();
+  ASSERT_FALSE(queue_->ResponseFromPeer(kPeerUuid, response));
+
+  // Once everything is persisted, the pending field is gone and there is
+  // nothing to send.
+  response.mutable_status()->Clear();
+  SetLastReceivedAndLastCommitted(&response, last_in_log, /*last_committed_idx=*/0);
+  ASSERT_FALSE(queue_->ResponseFromPeer(kPeerUuid, response));
 }
 
 TEST_F(ConsensusQueueTest, NoOpsToAdd) {

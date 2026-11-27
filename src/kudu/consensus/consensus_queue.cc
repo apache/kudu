@@ -196,7 +196,8 @@ PeerMessageQueue::PeerMessageQueue(const scoped_refptr<MetricEntity>& metric_ent
       log_cache_(metric_entity, std::move(log), local_peer_pb_.permanent_uuid(), tablet_id_),
       metrics_(metric_entity),
       time_manager_(time_manager),
-      allow_status_msg_for_failed_peer_(allow_status_msg_for_failed_peer) {
+      allow_status_msg_for_failed_peer_(allow_status_msg_for_failed_peer),
+      log_truncation_cnt_(0) {
   DCHECK(local_peer_pb_.has_permanent_uuid());
   DCHECK(local_peer_pb_.has_last_known_addr());
   DCHECK(last_locally_replicated.IsInitialized());
@@ -210,6 +211,7 @@ PeerMessageQueue::PeerMessageQueue(const scoped_refptr<MetricEntity>& metric_ent
   queue_state_.mode = NON_LEADER;
   queue_state_.majority_size_ = -1;
   queue_state_.last_appended = std::move(last_locally_replicated);
+  queue_state_.last_persisted = queue_state_.last_appended;
   queue_state_.committed_index = last_locally_committed.index();
   queue_state_.state = kQueueOpen;
   // TODO(mpercy): Merge LogCache::Init() with its constructor.
@@ -368,6 +370,7 @@ void PeerMessageQueue::CheckPeersInActiveConfigIfLeaderUnlocked() const {
 }
 
 void PeerMessageQueue::LocalPeerAppendFinished(const OpId& id,
+                                               uint64_t log_truncation_count,
                                                const StatusCallback& callback,
                                                const Status& status) {
   // If the server is being destructed, the log may be unavailable.
@@ -388,6 +391,27 @@ void PeerMessageQueue::LocalPeerAppendFinished(const OpId& id,
   {
     std::lock_guard lock(queue_lock_);
     fake_response.mutable_status()->set_last_committed_idx(queue_state_.committed_index);
+
+    // Avoid observing the persistence of discarded log records when the log
+    // is truncated and then rolled forward with operations from a newer term.
+    bool do_update = false;
+    if (log_truncation_cnt_ == log_truncation_count) {
+      // Log truncation 'version' is up to date, i.e. no new truncations
+      // happened since scheduling to persist recently appended log entries.
+      do_update = true;
+      log_truncated_after_idx_.reset();
+    } else {
+      DCHECK(log_truncated_after_idx_.has_value());
+      if (log_truncated_after_idx_.has_value() &&
+          id.index() <= log_truncated_after_idx_.value()) {
+        // This is a pre-truncation record: it stays persisted in the log.
+        do_update = true;
+      }
+    }
+    if (do_update) {
+      DCHECK_GT(id, queue_state_.last_persisted);
+      queue_state_.last_persisted = id;
+    }
   }
   ResponseFromPeer(local_peer_pb_.permanent_uuid(), fake_response);
 
@@ -437,6 +461,7 @@ Status PeerMessageQueue::AppendOperations(vector<ReplicateRefPtr> msgs,
   if (queue_state_.mode == LEADER) {
     time_manager_->AdvanceSafeTimeWithMessage(*msgs.back()->get());
   }
+  const auto tc = log_truncation_cnt_;
 
   // Unlock ourselves during Append to prevent a deadlock: it's possible that
   // the log buffer is full, in which case AppendOperations would block. However,
@@ -444,12 +469,15 @@ Status PeerMessageQueue::AppendOperations(vector<ReplicateRefPtr> msgs,
   // which also needs queue_lock_.
   lock.unlock();
   RETURN_NOT_OK(log_cache_.AppendOperations(
-      std::move(msgs), [this, last_id, log_append_callback](const Status& s) {
-        this->LocalPeerAppendFinished(last_id, log_append_callback, s);
+      std::move(msgs),
+      [this, last_id, tc, log_append_callback](const Status& s) {
+        this->LocalPeerAppendFinished(last_id, tc, log_append_callback, s);
       }));
   lock.lock();
   DCHECK(last_id.IsInitialized());
   queue_state_.last_appended = std::move(last_id);
+  // NOTE: queue_state_.last_persisted will be updated with 'last_id' right
+  //       before log_append_callback call on successful log flushing
   UpdateMetricsUnlocked();
 
   return Status::OK();
@@ -466,6 +494,14 @@ void PeerMessageQueue::TruncateOpsAfter(int64_t index) {
     std::lock_guard lock(queue_lock_);
     DCHECK(op.IsInitialized());
     queue_state_.last_appended = op;
+    if (queue_state_.last_persisted > op) {
+      // If the first op being truncated has been persisted already, update
+      // queue_state_.last_persisted accordingly.
+      queue_state_.last_persisted = op;
+    }
+    log_truncated_after_idx_ =
+        std::min(log_truncated_after_idx_.value_or(op.index()), op.index());
+    ++log_truncation_cnt_;
   }
   log_cache_.TruncateOpsAfter(op.index());
 }
@@ -474,6 +510,12 @@ OpId PeerMessageQueue::GetLastOpIdInLog() const {
   std::lock_guard lock(queue_lock_);
   DCHECK(queue_state_.last_appended.IsInitialized());
   return queue_state_.last_appended;
+}
+
+OpId PeerMessageQueue::GetLastPersistedOpId() const {
+  std::lock_guard lock(queue_lock_);
+  DCHECK(queue_state_.last_persisted.IsInitialized());
+  return queue_state_.last_persisted;
 }
 
 OpId PeerMessageQueue::GetNextOpId() const {
@@ -1222,7 +1264,7 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
     // sent them anything, start after the last-committed op in their log, which
     // is guaranteed by the Raft protocol to be a valid op.
 
-    bool peer_has_prefix_of_log = IsOpInLog(status.last_received());
+    const bool peer_has_prefix_of_log = IsOpInLog(status.last_received());
     if (peer_has_prefix_of_log) {
       // If the latest thing in their log is in our log, we are in sync.
       peer->last_received = status.last_received();
@@ -1252,6 +1294,11 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
           << "its last log entry " << OpIdToString(status.last_received()) << " is not in "
           << "this leader's log and it has not received anything from this leader yet. "
           << "Falling back to committed index " << peer->last_known_committed_index;
+    }
+    if (status.has_last_received_pending()) {
+      peer->last_received_pending = status.last_received_pending();
+    } else {
+      peer->last_received_pending.reset();
     }
 
     if (peer->last_exchange_status != PeerStatus::OK) {
@@ -1337,9 +1384,19 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
     }
 
     // If the peer's committed index is lower than our own, or if our log has
-    // the next request for the peer, set 'send_more_immediately' to true.
-    send_more_immediately = peer->last_known_committed_index < queue_state_.committed_index ||
-                            log_cache_.HasOpBeenWritten(peer->next_index);
+    // the next request for the peer, set 'send_more_immediately' to true
+    // unless the peer indicated that there are in-flight operations from
+    // prior requests: e.g., those might have timed out while waiting for WAL
+    // sync to complete. If the peer populated the
+    // ConsensusStatusPB::last_received_pending field in its response,
+    // none of the messages from the request were queued to appended
+    // into the peer's WAL. In such a case, let the peer's WAL to catch up
+    // instead of flooding it with duplicate requests.
+    //
+    // TODO(aserbin): add more advanced logic for the latter case?
+    send_more_immediately = !peer->last_received_pending.has_value() &&
+        (peer->last_known_committed_index < queue_state_.committed_index ||
+         log_cache_.HasOpBeenWritten(peer->next_index));
 
     log_cache_.EvictThroughOp(queue_state_.all_replicated_index);
 

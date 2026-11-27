@@ -102,6 +102,7 @@ METRIC_DECLARE_entity(server);
 METRIC_DECLARE_entity(tablet);
 METRIC_DECLARE_counter(transaction_memory_pressure_rejections);
 METRIC_DECLARE_histogram(election_duration);
+METRIC_DECLARE_histogram(handler_latency_kudu_consensus_ConsensusService_UpdateConsensus);
 METRIC_DECLARE_gauge_int64(time_since_last_leader_heartbeat);
 METRIC_DECLARE_gauge_int64(failed_elections_since_stable_leader);
 METRIC_DECLARE_gauge_uint64(hybrid_clock_timestamp);
@@ -2224,6 +2225,86 @@ TEST_F(RaftConsensusITest, TestLargeBatches) {
   ASSERT_LE(num_wals, num_batches + 2);
 }
 
+// Returns the number of completed UpdateConsensus() calls at the specified
+// tablet server.
+static int64_t CountUpdateConsensusCalls(ExternalTabletServer* ets) {
+  int64_t ret;
+  CHECK_OK(GetInt64Metric(
+      ets->bound_http_hostport(),
+      &METRIC_ENTITY_server,
+      "kudu.tabletserver",
+      &METRIC_handler_latency_kudu_consensus_ConsensusService_UpdateConsensus,
+      "total_count",
+      &ret));
+  return ret;
+}
+
+// A leader must not flood a follower with UpdateConsensus() requests carrying
+// duplicate operations when the follower's WAL sync stalls for longer than
+// the consensus RPC timeout. If the follower has already received and appended
+// all the operations re-sent by the leader after the timeout, it responds right
+// away without waiting for its WAL sync to complete. Upon receiving such
+// a response, the leader shouldn't immediately send another request containing
+// nothing but the very same operations: otherwise, the leader and the follower
+// end up in a tight RPC loop until the follower's WAL catches up. This is
+// similar to the issue described in KUDU-1469.
+TEST_F(RaftConsensusITest, NoDuplicateRequestFloodWhileFollowerWalStalled) {
+  SKIP_IF_SLOW_NOT_ALLOWED();
+
+  // With no tight RPC loop, the number of UpdateConsensus() calls completed
+  // by the follower in 'kRunTime' is bounded by the number of heartbeats
+  // sent over the scenario's runtime and the requests
+  // the leader times out on, and a burst of calls once a WAL sync completes:
+  // (kRunTimeMs / kRaftHeartbeatIntervalMs) provides very wide safety margin.
+  constexpr int64_t kRunTimeMs = 5000;
+  constexpr int64_t kRaftHeartbeatIntervalMs = 50;
+  static const int64_t kMaxUpdateCalls = kRunTimeMs / kRaftHeartbeatIntervalMs;
+  constexpr int kNumRows = 1000;
+  const vector<string> kTsFlags = {
+    // Make the leader give up on outstanding requests to the follower sooner
+    // than the injected WAL latency.
+    "--consensus_rpc_timeout_ms=1000",
+    // Make the operations pending at the follower span over a full batch.
+    "--consensus_max_batch_size_bytes=50000",
+    // Increase the frequency of Raft heartbeating for better safety margin.
+    Substitute("--raft_heartbeat_interval_ms=$0", kRaftHeartbeatIntervalMs),
+  };
+  NO_FATALS(BuildAndStart(kTsFlags));
+
+  vector<TServerDetails*> followers;
+  GetOnlyLiveFollowerReplicas(tablet_id_, &followers);
+  ASSERT_FALSE(followers.empty());
+  auto* follower = cluster_->tablet_server_by_uuid(followers.front()->uuid());
+
+  // Make every WAL sync at the follower longer than the consensus RPC timeout.
+  ASSERT_OK(cluster_->SetFlag(follower, "log_inject_latency_ms_mean", "2000"));
+  ASSERT_OK(cluster_->SetFlag(follower, "log_inject_latency_ms_stddev", "1"));
+  ASSERT_OK(cluster_->SetFlag(follower, "log_inject_latency", "true"));
+
+  // Write enough data for the leader to have many batches of operations
+  // to replicate to the follower. The leader and the other follower comprise
+  // the majority, so the writes succeed while the follower's WAL is stalled.
+  {
+    TestWorkload workload(cluster_.get());
+    workload.set_table_name(kTableId);
+    workload.set_payload_bytes(1000);
+    workload.set_write_batch_size(5);
+    workload.Setup();
+    workload.Start();
+    ASSERT_EVENTUALLY([&] {
+      ASSERT_GE(workload.rows_inserted(), kNumRows);
+    });
+    workload.StopAndJoin();
+  }
+
+  const auto num_calls_before = CountUpdateConsensusCalls(follower);
+  SleepFor(MonoDelta::FromMilliseconds(kRunTimeMs));
+  const auto num_calls = CountUpdateConsensusCalls(follower) - num_calls_before;
+  ASSERT_GT(num_calls, 0);
+  ASSERT_LT(num_calls, kMaxUpdateCalls)
+      << "the leader flooded the follower with UpdateConsensus() requests "
+         "while the follower's WAL sync was stalled";
+}
 
 // Regression test for KUDU-1469, a case in which a leader and follower could get "stuck"
 // in a tight RPC loop, in which the leader would repeatedly send a batch of ops that the
