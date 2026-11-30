@@ -432,7 +432,7 @@ unique_ptr<Mode> BuildRemoteReplicaMode() {
       .Build();
 
   unique_ptr<Action> dump_replica =
-      TServerActionBuilder("dump", &DumpReplica, Disposition::SurfaceMetadata())
+      TServerActionBuilder("dump", &DumpReplica, Disposition::SurfaceUserData())
       .Description("Dump the data of a tablet replica on a Kudu Tablet Server")
       .AddRequiredParameter({ kTabletIdArg, kTabletIdArgDesc })
       .Build();

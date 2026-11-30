@@ -1275,11 +1275,15 @@ TEST(ToolActionMcpTest, ServeConnectionFlagExplicitlySetToDefaultIsForwarded) {
 // is set, and calling one while hidden names that flag.
 TEST(ToolActionMcpTest, UserDataToolsRequireAllowDataReads) {
   ASSERT_FALSE(FLAGS_mcp_allow_data_reads);
-  ASSERT_FALSE(Contains(ToolNames(RunToolsList(/*allow_writes=*/true)),
-                        "table_scan"));
+  const vector<string> hidden = ToolNames(RunToolsList(/*allow_writes=*/true));
+  ASSERT_FALSE(Contains(hidden, "table_scan"));
+  ASSERT_FALSE(Contains(hidden, "table_locate_row"));
+  ASSERT_FALSE(Contains(hidden, "remote_replica_dump"));
   const vector<string> names = ToolNames(
       RunToolsList(/*allow_writes=*/false, /*allow_data_reads=*/true));
   ASSERT_TRUE(Contains(names, "table_scan"));
+  ASSERT_TRUE(Contains(names, "table_locate_row"));
+  ASSERT_TRUE(Contains(names, "remote_replica_dump"));
   ASSERT_TRUE(Contains(names, "wal_dump"));
   // Metadata reads do not depend on the data gate.
   ASSERT_TRUE(Contains(ToolNames(RunToolsList(/*allow_writes=*/false)),
@@ -1312,6 +1316,8 @@ TEST(ToolActionMcpTest, DescriptionNotesNodeLocalScopeAndUserData) {
            { "cluster_ksck", false, false },
            { "fs_list", true, false },
            { "table_scan", false, true },
+           { "table_locate_row", false, true },
+           { "remote_replica_dump", false, true },
            { "wal_dump", true, true },
        }) {
     SCOPED_TRACE(e.tool);

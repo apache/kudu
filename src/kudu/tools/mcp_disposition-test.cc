@@ -168,8 +168,15 @@ TEST(McpDispositionTest, RepresentativeActionsOfEachKind) {
 // them separately from metadata reads.
 TEST(McpDispositionTest, UserDataReadsAreTagged) {
   unique_ptr<Mode> root = BuildRootMode("kudu");
-  ASSERT_NO_FATAL_FAILURE(CheckAction(root.get(), {"table", "scan"}, kSurface, kCluster,
-                                      /*user_data=*/true));
+  const vector<vector<string>> kClusterUserDataPaths = {
+    {"table", "scan"},
+    {"table", "locate_row"},
+    {"remote_replica", "dump"},
+  };
+  for (const auto& path : kClusterUserDataPaths) {
+    ASSERT_NO_FATAL_FAILURE(CheckAction(root.get(), path, kSurface, kCluster,
+                                        /*user_data=*/true));
+  }
   const vector<vector<string>> kNodeLocalUserDataPaths = {
     {"wal", "dump"},
     {"local_replica", "dump", "rowset"},

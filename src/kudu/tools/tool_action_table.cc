@@ -2052,7 +2052,7 @@ unique_ptr<Mode> BuildTableMode() {
       .Build();
 
   unique_ptr<Action> locate_row =
-      ClusterActionBuilder("locate_row", &LocateRow, Disposition::SurfaceMetadata())
+      ClusterActionBuilder("locate_row", &LocateRow, Disposition::SurfaceUserData())
       .Description("Locate which tablet a row belongs to")
       .ExtraDescription("Provide the primary key as a JSON array of primary "
                         "key values, e.g. '[1, \"foo\", 2, \"bar\"]'. The "
