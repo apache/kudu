@@ -114,6 +114,14 @@ See [Kudu's Spark Streaming
 tests](https://github.com/apache/kudu/blob/master/java/kudu-spark/src/test/scala/org/apache/kudu/spark/kudu/StreamingTest.scala)
 for example usage.
 
+#### [BladePipe](https://www.bladepipe.com/)
+BladePipe is a data integration platform that supports Apache Kudu as a target
+for migrating and synchronizing data from supported source databases. See the
+[MySQL-to-Kudu documentation](https://www.bladepipe.com/docs/dataMigrationAndSync/connection/mysql-to-kudu/)
+for a supported pipeline and its configuration, and the
+[supported versions](https://www.bladepipe.com/docs/dataMigrationAndSync/datasource_version/)
+for Kudu server compatibility.
+
 #### [Confluent Platform Kafka](https://www.confluent.io/product/confluent-platform)
 Apache Kafka is an open-source distributed event streaming platform used by
 thousands of companies for high-performance data pipelines, streaming
