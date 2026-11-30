@@ -70,6 +70,13 @@ TEST(TestDecimalUtil, TestToString) {
             DecimalToString(kMinUnscaledDecimal128, kMaxDecimal128Precision));
 
   ASSERT_EQ("0", DecimalToString(0, 0));
+  ASSERT_EQ("0.00", DecimalToString(0, 2));
+  ASSERT_EQ("0.9", DecimalToString(9, 1));
+  ASSERT_EQ("0.09", DecimalToString(9, 2));
+  ASSERT_EQ("1.0", DecimalToString(10, 1));
+  ASSERT_EQ("0.10", DecimalToString(10, 2));
+  ASSERT_EQ("1.1", DecimalToString(11, 1));
+  ASSERT_EQ("0.11", DecimalToString(11, 2));
   ASSERT_EQ("12345", DecimalToString(12345, 0));
   ASSERT_EQ("-12345", DecimalToString(-12345, 0));
   ASSERT_EQ("123.45", DecimalToString(12345, 2));

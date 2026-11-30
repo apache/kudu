@@ -48,6 +48,7 @@ int128_t MinUnscaledDecimal(int8_t precision) {
 // https://bugs.llvm.org/show_bug.cgi?id=16404
 ATTRIBUTE_NO_SANITIZE_UNDEFINED
 string DecimalToString(int128_t d, int8_t scale) {
+  DCHECK_GE(scale, 0);
   // 38 digits, 1 extra leading zero, decimal point,
   // and sign are good for 128-bit or smaller decimals.
   char local[41];
@@ -74,7 +75,7 @@ string DecimalToString(int128_t d, int8_t scale) {
   }
   // Add leading "0.".
   if (fractional) {
-    if (d != 0) {
+    if (scale != 0) {
       *--p = '.';
     }
     *--p = '0';
