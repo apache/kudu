@@ -1,2 +1,6 @@
+staging:
+  profile: ~
+  whoami: asf-staging
+
 publish:
-    whoami: asf-site
+  whoami: asf-site
