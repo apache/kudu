@@ -477,13 +477,13 @@ RaftConsensus::CommittingCmetaFlushCtxScope::CommittingCmetaFlushCtxScope(
     RaftConsensus* consensus, FlushContext* flush_ctx)
     : consensus_(consensus),
       prev_(consensus->committing_cmeta_flush_ctx_) {
-  DCHECK_NE(nullptr, flush_ctx);
-  DCHECK_NE(nullptr, consensus);
+  DCHECK(flush_ctx);
+  DCHECK(consensus);
 
   // Swapping flush context is allowed only when lock_ is held.
   DCHECK(consensus_->lock_.is_locked());
   // Flush contexts cannot be embedded or interleaved.
-  DCHECK_EQ(nullptr, prev_);
+  DCHECK(!prev_);
   consensus_->committing_cmeta_flush_ctx_ = flush_ctx;
 }
 
@@ -491,7 +491,7 @@ RaftConsensus::CommittingCmetaFlushCtxScope::~CommittingCmetaFlushCtxScope() {
   // Swapping flush context is allowed only when lock_ is held.
   DCHECK(consensus_->lock_.is_locked());
   // Flush contexts cannot be embedded or interleaved.
-  DCHECK_EQ(nullptr, prev_);
+  DCHECK(!prev_);
   consensus_->committing_cmeta_flush_ctx_ = prev_;
 }
 
