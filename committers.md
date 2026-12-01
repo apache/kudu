@@ -16,6 +16,7 @@ Following is a list of current Kudu committers and members of the Kudu PMC.
 | achennaka | Abhishek Chennaka | PMC |
 | adar | Adar Dembo | PMC |
 | alexey | Alexey Serbin | PMC |
+| ashwani | Ashwani Raina | PMC |
 | awong | Andrew Wong | VP, PMC |
 | bankim | Bankim Bhavsar | PMC |
 | bchang | Binglin Chang | PMC |
@@ -32,6 +33,7 @@ Following is a list of current Kudu committers and members of the Kudu PMC.
 | kedeng | Ke Deng | PMC |
 | laiyingchun | Yingchun Lai | PMC |
 | mattmann | Chris Mattmann | PMC |
+| mgreber | Marton Greber | PMC |
 | misty | Misty Linville | PMC |
 | mpercy | Mike Percy | PMC |
 | sailesh | Sailesh Mukil | PMC |
@@ -42,7 +44,9 @@ Following is a list of current Kudu committers and members of the Kudu PMC.
 | wdberkeley | William Berkeley | PMC |
 | yaoxu | Yao Xu | PMC |
 | yaozhang | Yao Zhang | PMC |
+| zchovan | Zoltan Chovan | PMC |
 | zhangyifan | Yifan Zhang | PMC |
+| zmartonka | Zoltan Martonka | PMC |
 
 
 Committership is a recognition of an individual’s contribution within the
