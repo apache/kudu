@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 #include "kudu/gutil/macros.h"
@@ -85,6 +86,13 @@ class AcceptorPool {
   const int listen_backlog_;
   std::vector<scoped_refptr<Thread>> threads_;
 #if defined(KUDU_HAS_DIAGNOSTIC_SOCKET)
+  // Serializes GetPendingConnectionsNum() with Start() and Shutdown(), which
+  // initialize and close the sockets it uses. GetPendingConnectionsNum() is
+  // called by metric readers (e.g., the diagnostics log thread of a Kudu
+  // server) at any time. The lock is held across the netlink syscalls of
+  // DiagnosticSocket::Query(), which also keeps concurrent readers from
+  // interleaving their requests and responses on the shared netlink socket.
+  mutable std::mutex diag_socket_lock_;
   DiagnosticSocket diag_socket_;
 #endif // #if defined(KUDU_HAS_DIAGNOSTIC_SOCKET) ...
 

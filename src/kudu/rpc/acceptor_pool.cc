@@ -164,7 +164,10 @@ AcceptorPool::~AcceptorPool() {
 Status AcceptorPool::Start(int num_threads) {
   RETURN_NOT_OK(socket_.Listen(listen_backlog_));
 #if defined(KUDU_HAS_DIAGNOSTIC_SOCKET)
-  WARN_NOT_OK(diag_socket_.Init(), "could not initialize diagnostic socket");
+  {
+    std::lock_guard guard(diag_socket_lock_);
+    WARN_NOT_OK(diag_socket_.Init(), "could not initialize diagnostic socket");
+  }
 #endif
 
   for (int i = 0; i < num_threads; i++) {
@@ -209,6 +212,10 @@ void AcceptorPool::Shutdown() {
   threads_.clear();
 
 #if defined(KUDU_HAS_DIAGNOSTIC_SOCKET)
+  // GetPendingConnectionsNum() uses both the diagnostic and the listening
+  // socket. Close them under the lock so that a concurrent query completes
+  // before the sockets are closed, and any later query sees 'closing_' set.
+  std::lock_guard guard(diag_socket_lock_);
   WARN_NOT_OK(diag_socket_.Close(), "error closing diagnostic socket");
 #endif
 
@@ -238,7 +245,14 @@ int64_t AcceptorPool::num_rpc_connections_accepted() const {
 Status AcceptorPool::GetPendingConnectionsNum(uint32_t* result) const {
 #if defined(KUDU_HAS_DIAGNOSTIC_SOCKET)
   DiagnosticSocket::TcpSocketInfo info;
-  RETURN_NOT_OK(diag_socket_.Query(socket_, &info));
+  {
+    std::lock_guard guard(diag_socket_lock_);
+    // Shutdown() sets 'closing_' before closing the sockets under the lock.
+    if (PREDICT_FALSE(closing_)) {
+      return Status::IllegalState("acceptor pool is shutting down");
+    }
+    RETURN_NOT_OK(diag_socket_.Query(socket_, &info));
+  }
   *result = info.rx_queue_size;
 
   return Status::OK();

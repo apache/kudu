@@ -19,6 +19,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -2238,6 +2239,37 @@ TEST_P(TestRpcSocketTxRxQueue, CustomAcceptorRxQueueSamplingFrequency) {
   ASSERT_EVENTUALLY([&] {
     ASSERT_EQ(2, rx_queue_size->TotalCount());
   });
+}
+
+// Make sure it's safe to read the 'rpc_pending_connections' metric while the
+// server messenger is shutting down. That's what happens when the diagnostics
+// log thread of a Kudu server dumps metrics while the server is shutting down.
+// Before the fix, TSAN reported a data race on the acceptor pool's diagnostic
+// socket in this scenario.
+TEST_P(TestRpcSocketTxRxQueue, PendingConnectionsMetricWhileShuttingDown) {
+  Sockaddr server_addr;
+  ASSERT_OK(StartTestServer(&server_addr));
+
+  // The server messenger registers the gauge when adding its acceptor pool.
+  scoped_refptr<FunctionGauge<int32_t>> pending_connections_gauge(
+      down_cast<FunctionGauge<int32_t>*>(server_messenger_->metric_entity()->
+          FindOrNull(METRIC_rpc_pending_connections).get()));
+  ASSERT_NE(nullptr, pending_connections_gauge.get());
+
+  std::atomic<bool> stop(false);
+  thread reader([&]() {
+    while (!stop) {
+      pending_connections_gauge->value();
+    }
+  });
+  auto cleanup = MakeScopedCleanup([&]() {
+    stop = true;
+    reader.join();
+  });
+
+  // Let the reader thread get going before shutting down the messenger.
+  SleepFor(MonoDelta::FromMilliseconds(10));
+  server_messenger_->Shutdown();
 }
 
 class TestRpcWithIpModes: public RpcTestBase,
