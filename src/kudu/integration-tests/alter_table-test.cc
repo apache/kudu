@@ -329,6 +329,7 @@ class AlterTableTest : public KuduTest {
       ASSERT_EQ(replication_factor, tablet_replica_->consensus()->CommittedConfig().peers().size());
 
       scoped_refptr<TabletReplica> first_node_replica;
+      std::shared_ptr<Tablet> first_node_tablet;
       uint64_t first_count = 0;
       int actual_replica_count = 0;
       for (int i = 0; i < num_tservers(); i++) {
@@ -338,19 +339,23 @@ class AlterTableTest : public KuduTest {
         if (cur_node_replicas.empty()) continue;
         ASSERT_EQ(1, cur_node_replicas.size());
         const auto& cur_node_replica = cur_node_replicas[0];
-        if (!cur_node_replica->tablet()) continue;
+        // A replica might be shut down concurrently (e.g., when evicted after
+        // decreasing the replication factor), and TabletReplica::tablet()
+        // returns nullptr once that happens. Keep a reference to the tablet
+        // to avoid dereferencing a null pointer below.
+        const auto cur_node_tablet = cur_node_replica->shared_tablet();
+        if (!cur_node_tablet) continue;
 
         ASSERT_OK(cur_node_replica->CheckRunning());
         if (!first_node_replica) {
           first_node_replica = cur_node_replica;
+          first_node_tablet = cur_node_tablet;
           if (verify_row_count == VerifyRowCount::kEnable) {
             ASSERT_OK(first_node_replica->CountLiveRows(&first_count));
           }
         } else {
-          ASSERT_EQ(first_node_replica->tablet()->tablet_id(),
-            cur_node_replica->tablet()->tablet_id());
-          ASSERT_EQ(*(first_node_replica->tablet()->schema()),
-                    *(cur_node_replica->tablet()->schema()));
+          ASSERT_EQ(first_node_tablet->tablet_id(), cur_node_tablet->tablet_id());
+          ASSERT_EQ(*(first_node_tablet->schema()), *(cur_node_tablet->schema()));
           if (verify_row_count == VerifyRowCount::kEnable) {
             uint64_t cur_count = 0;
             ASSERT_OK(cur_node_replica->CountLiveRows(&cur_count));
@@ -2424,6 +2429,19 @@ TEST_F(ReplicatedAlterTableTest, AlterTableAndDropTablet) {
 #endif
 
   static constexpr const char* const kTableName = "many-ranges-table";
+
+  // The injected WAL latency below affects the master's system catalog as
+  // well, so a single AlterTable RPC might take longer than the default
+  // client RPC timeout. In such a case the client would retry the request
+  // even if the master has already applied it, and the retried request
+  // would fail (e.g., "no range partition to drop"). To avoid that, use
+  // a client with a much longer per-RPC timeout.
+  ASSERT_OK(KuduClientBuilder()
+      .add_master_server_addr(cluster_->mini_master()->bound_rpc_addr_str())
+      .default_admin_operation_timeout(MonoDelta::FromSeconds(120))
+      .default_rpc_timeout(MonoDelta::FromSeconds(120))
+      .Build(&client_));
+
   const auto fill_row = [&] (int32_t value) {
     unique_ptr<KuduPartialRow> row(schema_.NewRow());
     CHECK_OK(row->SetInt32("c0", value));
@@ -2547,7 +2565,11 @@ TEST_F(ReplicatedAlterTableTest, AlterReplicationFactorWhileScanning) {
   ASSERT_OK(SetReplicationFactor(kTableName, 3));
   ASSERT_EVENTUALLY([&] {
     tablet_replica_ = LookupLeaderTabletReplica();
-    NO_FATALS(VerifyTabletReplicaCount(3, VerifyRowCount::kEnable));
+    // The newly added replicas are copied over with all the data in the WAL,
+    // and bootstrapping them while the table is being actively scanned might
+    // take a long time, especially in sanitizer builds.
+    NO_FATALS(VerifyTabletReplicaCount(
+        3, VerifyRowCount::kEnable, MonoDelta::FromSeconds(120)));
     ASSERT_EQ(1, tablet_replica_->tablet()->metadata()->schema_version());
   });
 
@@ -2583,7 +2605,11 @@ TEST_F(ReplicatedAlterTableTest, AlterReplicationFactorWhileWriting) {
   workload.set_num_replicas(1);
   workload.set_num_write_threads(10);
   workload.set_payload_bytes(1024);
-  workload.set_write_timeout_millis(5 * 1000);
+  // An AlterSchema operation holds the tablet's schema lock exclusively
+  // while waiting for an in-flight MRS flush to complete, so writes might be
+  // blocked for the whole duration of the flush. With the settings above,
+  // flushing a large MRS might take more than 10 seconds in sanitizer builds.
+  workload.set_write_timeout_millis(60 * 1000);
   workload.set_timeout_allowed(false);
   workload.set_network_error_allowed(false);
   workload.set_remote_error_allowed(false);
