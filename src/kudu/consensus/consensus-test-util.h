@@ -429,9 +429,14 @@ class NoOpTestPeerProxyFactory : public PeerProxyFactory {
 typedef std::unordered_map<std::string, std::shared_ptr<RaftConsensus>> TestPeerMap;
 
 // Thread-safe manager for list of peers being used in tests.
-class TestPeerMapManager {
+class TestPeerMapManager final {
  public:
-  explicit TestPeerMapManager(RaftConfigPB config) : config_(std::move(config)) {}
+  explicit TestPeerMapManager(RaftConfigPB config)
+      : config_(std::move(config)) {
+  }
+  ~TestPeerMapManager() {
+    Clear();
+  }
 
   void AddPeer(const std::string& peer_uuid, const std::shared_ptr<RaftConsensus>& peer) {
     std::lock_guard lock(lock_);

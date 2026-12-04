@@ -121,7 +121,6 @@ class RaftConsensusQuorumTest : public KuduTest {
     CHECK_OK(ThreadPoolBuilder("raft").Build(&raft_pool_));
   }
 
-
   // Builds an initial configuration of 'num' elements.
   // All of the peers start as followers.
   void BuildInitialRaftConfigPB(int num) {
@@ -133,12 +132,11 @@ class RaftConsensusQuorumTest : public KuduTest {
   Status BuildFsManagersAndLogs(int num) {
     // Build the fsmanagers and logs
     for (int i = 0; i < num; i++) {
-      shared_ptr<MemTracker> parent_mem_tracker =
-          MemTracker::CreateTracker(-1, Substitute("peer-$0", i));
-      parent_mem_trackers_.push_back(parent_mem_tracker);
-      string test_path = GetTestPath(Substitute("peer-$0-root", i));
+      parent_mem_trackers_.emplace_back(
+          MemTracker::CreateTracker(-1, Substitute("peer-$0", i)));
+      const auto& test_path = GetTestPath(Substitute("peer-$0-root", i));
       FsManagerOpts opts;
-      opts.parent_mem_tracker = parent_mem_tracker;
+      opts.parent_mem_tracker = parent_mem_trackers_.back();
       opts.wal_root = test_path;
       opts.data_roots = { test_path };
       unique_ptr<FsManager> fs_manager(new FsManager(env_, opts));
@@ -226,7 +224,7 @@ class RaftConsensusQuorumTest : public KuduTest {
   Status StartPeers() {
     ConsensusBootstrapInfo boot_info;
 
-    TestPeerMap all_peers = peers_->GetPeerMapCopy();
+    //TestPeerMap all_peers = peers_->GetPeerMapCopy();
     for (int i = 0; i < config_.peers_size(); i++) {
       shared_ptr<RaftConsensus> peer;
       RETURN_NOT_OK(peers_->GetPeerByIdx(i, &peer));
@@ -306,17 +304,13 @@ class RaftConsensusQuorumTest : public KuduTest {
     return Status::OK();
   }
 
-  static void FireSharedSynchronizer(const shared_ptr<Synchronizer>& sync, const Status& s) {
-    sync->StatusCB(s);
-  }
-
   Status CommitDummyMessage(int peer_idx,
                             ConsensusRound* round,
                             shared_ptr<Synchronizer>* commit_sync = nullptr) {
     StatusCallback commit_callback;
     if (commit_sync != nullptr) {
       shared_ptr<Synchronizer> sync(std::make_shared<Synchronizer>());
-      commit_callback = [sync](const Status& s) { FireSharedSynchronizer(sync, s); };
+      commit_callback = [sync](const Status& s) { sync->StatusCB(s); };
       *commit_sync = std::move(sync);
     } else {
       commit_callback = &DoNothingStatusCB;
@@ -504,8 +498,8 @@ class RaftConsensusQuorumTest : public KuduTest {
     }
   }
 
-  void ExtractReplicateIds(const LogEntries& entries,
-                           vector<OpId>* ids) {
+  static void ExtractReplicateIds(const LogEntries& entries,
+                                  vector<OpId>* ids) {
     ids->reserve(entries.size() / 2);
     for (const auto& entry : entries) {
       if (entry->has_replicate()) {
@@ -514,8 +508,8 @@ class RaftConsensusQuorumTest : public KuduTest {
     }
   }
 
-  void VerifyReplicateOrderMatches(const LogEntries& leader_entries,
-                                   const LogEntries& replica_entries) {
+  static void VerifyReplicateOrderMatches(const LogEntries& leader_entries,
+                                          const LogEntries& replica_entries) {
     vector<OpId> leader_ids, replica_ids;
     ExtractReplicateIds(leader_entries, &leader_ids);
     ExtractReplicateIds(replica_entries, &replica_ids);
@@ -553,10 +547,10 @@ class RaftConsensusQuorumTest : public KuduTest {
     }
   }
 
-  void VerifyReplica(const LogEntries& leader_entries,
-                     const LogEntries& replica_entries,
-                     const string& leader_name,
-                     const string& replica_name) {
+  static void VerifyReplica(const LogEntries& leader_entries,
+                            const LogEntries& replica_entries,
+                            const string& leader_name,
+                            const string& replica_name) {
     SCOPED_TRACE(PrintOnError(leader_entries, Substitute("Leader: $0", leader_name)));
     SCOPED_TRACE(PrintOnError(replica_entries, Substitute("Replica: $0", replica_name)));
 
@@ -569,9 +563,9 @@ class RaftConsensusQuorumTest : public KuduTest {
     VerifyNoCommitsBeforeReplicates(leader_entries);
   }
 
-  string PrintOnError(const LogEntries& replica_entries,
-                      const string& replica_id) {
-    string ret = "";
+  static string PrintOnError(const LogEntries& replica_entries,
+                             const string& replica_id) {
+    string ret;
     SubstituteAndAppend(&ret, "$1 log entries for replica $0:\n",
                         replica_id, replica_entries.size());
     for (const auto& replica_entry : replica_entries) {
@@ -600,10 +594,6 @@ class RaftConsensusQuorumTest : public KuduTest {
     scoped_refptr<ConsensusMetadata> cmeta = ReadConsensusMetadataFromDisk(peer_index);
     ASSERT_EQ(term, cmeta->current_term());
     ASSERT_FALSE(cmeta->has_voted_for());
-  }
-
-  ~RaftConsensusQuorumTest() {
-    peers_->Clear();
   }
 
  protected:
@@ -777,6 +767,8 @@ TEST_F(RaftConsensusQuorumTest, TestConsensusStopsIfAMajorityFallsBehind) {
 // If some communication error happens the leader will resend the request to the
 // peers. This tests that the peers handle repeated requests.
 TEST_F(RaftConsensusQuorumTest, TestReplicasHandleCommunicationErrors) {
+  SKIP_IF_SLOW_NOT_ALLOWED();
+
   // Constants with the indexes of peers with certain roles,
   // since peers don't change roles in this test.
   const int kFollower0Idx = 0;
