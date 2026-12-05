@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -1201,6 +1202,13 @@ TEST_F(ConsensusQueueTest, ClearLogCacheWhileClosing) {
 
   ASSERT_EQ(0, queue_->log_cache_.BytesUsed());
 }
+
+TEST_F(ConsensusQueueTest, NoOpsToAdd) {
+  const auto s = queue_->AppendOperations({}, [](const Status&) {});
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_STR_CONTAINS(s.ToString(), "no operations to append");
+}
+
 
 }  // namespace consensus
 }  // namespace kudu

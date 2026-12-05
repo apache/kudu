@@ -237,8 +237,8 @@ class PeerMessageQueue {
 
   // Appends a vector of messages to be replicated to the peers.
   // Returns OK unless the message could not be added to the queue for some
-  // reason (e.g. the queue reached max size), calls 'log_append_callback' when
-  // the messages are durable in the local Log.
+  // reason (e.g. the queue reached max size) or the 'msgs' container is empty.
+  // Calls 'log_append_callback' when the messages are durable in the local Log.
   // If it returns OK the queue takes ownership of 'msgs'.
   //
   // This is thread-safe against all of the read methods, but not thread-safe

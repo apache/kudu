@@ -420,5 +420,11 @@ TEST_F(LogCacheTest, TestMTReadAndWrite) {
   SleepFor(MonoDelta::FromSeconds(AllowSlowTests() ? 10 : 2));
 }
 
+TEST_F(LogCacheTest, AppendOperationsEmptyMessages) {
+  const auto s = cache_->AppendOperations({}, [](const Status&) {});
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_STR_CONTAINS(s.ToString(), "no operations to append");
+}
+
 } // namespace consensus
 } // namespace kudu

@@ -402,6 +402,9 @@ Status PeerMessageQueue::AppendOperation(const ReplicateRefPtr& msg) {
 
 Status PeerMessageQueue::AppendOperations(vector<ReplicateRefPtr> msgs,
                                           const StatusCallback& log_append_callback) {
+  if (PREDICT_FALSE(msgs.empty())) {
+    return Status::InvalidArgument("no operations to append");
+  }
 
   DFAKE_SCOPED_LOCK(append_fake_lock_);
   std::unique_lock lock(queue_lock_);

@@ -38,6 +38,7 @@
 #include "kudu/consensus/ref_counted_replicate.h"
 #include "kudu/gutil/map-util.h"
 #include "kudu/gutil/mathlimits.h"
+#include "kudu/gutil/port.h"
 #include "kudu/gutil/strings/human_readable.h"
 #include "kudu/gutil/strings/substitute.h"
 #include "kudu/util/flag_tags.h"
@@ -148,7 +149,9 @@ void LogCache::TruncateOpsAfterUnlocked(int64_t index) {
 
 Status LogCache::AppendOperations(vector<ReplicateRefPtr> msgs,
                                   const StatusCallback& callback) {
-  CHECK_GT(msgs.size(), 0);
+  if (PREDICT_FALSE(msgs.empty())) {
+    return Status::InvalidArgument("no operations to append");
+  }
 
   // SpaceUsed is relatively expensive, so do calculations outside the lock
   // and cache the result with each message.
@@ -214,9 +217,9 @@ Status LogCache::AppendOperations(vector<ReplicateRefPtr> msgs,
         this->LogCallback(last_idx_in_batch, borrowed_memory, callback, s);
       });
 
-  if (!log_status.ok()) {
-    LOG_WITH_PREFIX_UNLOCKED(ERROR) << "Couldn't append to log: " << log_status.ToString();
+  if (PREDICT_FALSE(!log_status.ok())) {
     tracker_->Release(mem_required);
+    LOG_WITH_PREFIX_UNLOCKED(ERROR) << "Couldn't append to log: " << log_status.ToString();
     return log_status;
   }
 

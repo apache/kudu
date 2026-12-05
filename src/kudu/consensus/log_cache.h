@@ -93,7 +93,8 @@ class LogCache {
   // If the cache memory limit is exceeded, the entries may no longer be in the cache
   // when the callback fires.
   //
-  // Returns non-OK if the Log append itself fails.
+  // Returns non-OK if the Log append itself fails or the 'msgs' container is
+  // empty.
   Status AppendOperations(std::vector<ReplicateRefPtr> msgs,
                           const StatusCallback& callback);
 
