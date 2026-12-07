@@ -108,7 +108,7 @@ class MultiRaftHeartbeatBatcher : public std::enable_shared_from_this<MultiRaftH
   ConsensusServiceProxyPtr consensus_proxy_;
 
   uint64_t next_id_ = 1;
-  std::unordered_map<int, PeriodicHeartbeater> peers_;
+  std::unordered_map<uint64_t, PeriodicHeartbeater> peers_;
   // Next required heartbeat time for a peer. queue_ is ordered by time.
   // After calling a peer, push it to the end of the queue with its next due time.
   // Since all callbacks share the same period (raft_heartbeat_interval_ms),
