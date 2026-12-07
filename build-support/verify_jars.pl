@@ -80,8 +80,6 @@ chomp(my @jars = `find . -type f -name \*.jar |
                          grep -v unshaded\.jar |
                          grep -v buildSrc.jar |
                          grep -v gradle-wrapper.jar |
-                         # Ignored because it's test only and unpublished.
-                         grep -v kudu-jepsen.*\.jar |
                          # Ignored because it's a tool jar that shades everything.
                          grep -v kudu-backup-tools.*\.jar |
                          # Ignored because it's an internal jar that shades everything.
