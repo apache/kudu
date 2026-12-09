@@ -247,6 +247,7 @@ set(UTIL_SRCS
   trace_metrics.cc
   user.cc
   url-coding.cc
+  utf8_escape.cc
   version_info.cc
   version_util.cc
   web_callback_registry.cc
@@ -614,6 +615,7 @@ ADD_KUDU_TEST(spinlock_profiling-test)
 ADD_KUDU_TEST(stack_watchdog-test PROCESSORS 2)
 ADD_KUDU_TEST(status-test)
 ADD_KUDU_TEST(string_case-test)
+ADD_KUDU_TEST(utf8_escape-test)
 ADD_KUDU_TEST(striped64-test RUN_SERIAL true)
 ADD_KUDU_TEST(subprocess-test)
 ADD_KUDU_TEST(thread-test)
