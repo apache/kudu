@@ -18,10 +18,6 @@
 #include "kudu/security/tls_context.h"
 
 #include <openssl/crypto.h>
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-#include <openssl/prov_ssl.h>
-#include <openssl/types.h>
-#endif
 #ifndef OPENSSL_NO_ECDH
 #include <openssl/ec.h> // IWYU pragma: keep
 #endif

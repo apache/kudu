@@ -18,9 +18,6 @@
 #include "kudu/security/tls_handshake.h"
 
 #include <openssl/crypto.h> // IWYU pragma: keep
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-#include <openssl/prov_ssl.h>
-#endif
 #include <openssl/ssl.h>
 
 #include <atomic>

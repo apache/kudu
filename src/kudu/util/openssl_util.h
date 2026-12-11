@@ -24,7 +24,6 @@
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
 #include <openssl/param_build.h>
 #include <openssl/params.h>
-#include <openssl/types.h>
 #endif
 #include <openssl/x509.h>
 

@@ -7,12 +7,8 @@
 #include <fnmatch.h>
 #include <fts.h>
 #include <glob.h>
-#include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-#include <openssl/types.h>
-#endif
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/socket.h>

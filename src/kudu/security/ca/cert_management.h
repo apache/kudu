@@ -19,11 +19,7 @@
 
 #include <openssl/asn1.h>
 #include <openssl/crypto.h>
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-#include <openssl/types.h>
-#else
 #include <openssl/ssl.h>
-#endif
 #include <openssl/x509.h>
 
 #include <cstdint>
@@ -33,7 +29,6 @@
 #include <glog/logging.h>
 
 #include "kudu/gutil/macros.h"
-#include "kudu/gutil/port.h"
 #include "kudu/gutil/strings/stringpiece.h"
 #include "kudu/util/locks.h"
 #include "kudu/util/monotime.h"

@@ -28,7 +28,6 @@
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
 #include <openssl/core_names.h>
 #include <openssl/param_build.h>
-#include <openssl/types.h>
 #else
 #include <openssl/ec.h>
 #include <openssl/pem.h>

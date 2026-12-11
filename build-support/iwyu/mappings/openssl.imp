@@ -29,11 +29,13 @@
     { include: ["<openssl/opensslconf.h>", private, "<openssl/ssl.h>", public ] },
     { include: ["<openssl/opensslv.h>", private, "<openssl/crypto.h>", public ] },
     { include: ["<openssl/ossl_typ.h>", private, "<openssl/ssl.h>", public ] },
+    { include: ["<openssl/prov_ssl.h>", private, "<openssl/ssl.h>", public ] },
     { include: ["<openssl/rsa.h>", private, "<openssl/x509.h>", public ] },
     { include: ["<openssl/safestack.h>", private, "<openssl/ssl.h>", public ] },
     { include: ["<openssl/ssl2.h>", private, "<openssl/ssl.h>", public ] },
     { include: ["<openssl/ssl23.h>", private, "<openssl/ssl.h>", public ] },
     { include: ["<openssl/ssl3.h>", private, "<openssl/ssl.h>", public ] },
     { include: ["<openssl/tls1.h>", private, "<openssl/ssl.h>", public ] },
+    { include: ["<openssl/types.h>", private, "<openssl/ssl.h>", public ] },
     { include: ["<openssl/x509err.h>", private, "<openssl/x509.h>", public ] },
 ]
