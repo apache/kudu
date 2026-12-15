@@ -1058,7 +1058,6 @@ build_thrift() {
   LIBS="$EXTRA_LIBS" \
     cmake \
     -DBOOST_ROOT=$PREFIX \
-    -DBUILD_AS3=OFF \
     -DBUILD_C_GLIB=OFF \
     -DBUILD_COMPILER=ON \
     -DBUILD_CPP=ON \

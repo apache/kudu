@@ -516,17 +516,11 @@ SPARSEPP_ARCHIVE=$SPARSEPP_NAME.tar.gz
 SPARSEPP_ANY_ARCH=1
 SPARSEPP_ANY_OS=1
 
-THRIFT_VERSION=0.23.0
-THRIFT_PATCHLEVEL=1
+THRIFT_VERSION=0.25.0
+THRIFT_PATCHLEVEL=0
 THRIFT_NAME=thrift-$THRIFT_VERSION
 THRIFT_SOURCE=$TP_SOURCE_DIR/$THRIFT_NAME
 THRIFT_ARCHIVE=$THRIFT_NAME.tar.gz
-THRIFT_PATCHES=(
- "patch -p1 < $TP_DIR/patches/thrift-e96bc4015.patch"
- "patch -p1 < $TP_DIR/patches/thrift-c1457c69f.patch"
- "patch -p1 < $TP_DIR/patches/thrift-5748bbb6b.patch"
- "patch -p1 < $TP_DIR/patches/thrift-e3c8c534c.patch"
-)
 
 # This would normally call autoreconf, but it does not succeed with autoreconf
 # 2.69-11 (RHEL 7): "autoreconf: 'configure.ac' or 'configure.in' is required".
