@@ -227,20 +227,21 @@ class OpState {
   virtual std::string ToString() const = 0;
 
   // Sets the timestamp for the op
-  virtual void set_timestamp(const Timestamp& timestamp) {
+  virtual void set_timestamp(const Timestamp& timestamp) noexcept {
     // make sure we set the timestamp only once
-    DCHECK_EQ(timestamp_, Timestamp::kInvalidTimestamp);
-    timestamp_ = timestamp;
+    DCHECK_EQ(Timestamp::kInvalidTimestamp,
+              timestamp_.load(std::memory_order_acquire));
+    timestamp_.store(timestamp, std::memory_order_release);
   }
 
-  Timestamp timestamp() const {
-    Timestamp t = timestamp_.load();
+  Timestamp timestamp() const noexcept {
+    Timestamp t = timestamp_.load(std::memory_order_acquire);
     DCHECK(t != Timestamp::kInvalidTimestamp);
     return t;
   }
 
-  bool has_timestamp() const {
-    return timestamp_.load() != Timestamp::kInvalidTimestamp;
+  bool has_timestamp() const noexcept {
+    return timestamp_.load(std::memory_order_acquire) != Timestamp::kInvalidTimestamp;
   }
 
   consensus::OpId* mutable_op_id() {
