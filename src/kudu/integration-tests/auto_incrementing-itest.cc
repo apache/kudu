@@ -18,13 +18,16 @@
 // Integration test for flexible partitioning (eg buckets, range partitioning
 // of PK subsets, etc).
 
+#include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <ostream>
+#include <set>
 #include <string>
 #include <thread>
 #include <type_traits>
-#include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include <glog/logging.h>
@@ -37,15 +40,25 @@
 #include "kudu/common/partial_row.h"
 #include "kudu/common/schema.h"
 #include "kudu/common/wire_protocol.h"
+#include "kudu/consensus/consensus.pb.h"
+#include "kudu/consensus/log.pb.h"
+#include "kudu/consensus/log_index.h"
+#include "kudu/consensus/log_reader.h"
+#include "kudu/consensus/log_util.h"
 #include "kudu/consensus/metadata.pb.h"
+#include "kudu/consensus/opid.pb.h"
+#include "kudu/gutil/map-util.h"
+#include "kudu/gutil/ref_counted.h"
+#include "kudu/gutil/stl_util.h"
 #include "kudu/gutil/strings/substitute.h"
+#include "kudu/integration-tests/cluster_itest_util.h"
 #include "kudu/integration-tests/cluster_verifier.h"
 #include "kudu/mini-cluster/external_mini_cluster.h"
 #include "kudu/rpc/rpc_controller.h"
 #include "kudu/tablet/tablet.pb.h"
 #include "kudu/tserver/tablet_server-test-base.h"
 #include "kudu/tserver/tserver.pb.h"
-#include "kudu/util/env_util.h"
+#include "kudu/util/metrics.h"
 #include "kudu/util/monotime.h"
 #include "kudu/util/path_util.h"
 #include "kudu/util/status.h"
@@ -64,7 +77,6 @@ using kudu::client::KuduTableCreator;
 using kudu::client::KuduUpdate;
 using kudu::client::KuduUpsert;
 using kudu::client::sp::shared_ptr;
-using kudu::env_util::ListFilesInDir;
 using kudu::rpc::RpcController;
 using kudu::tserver::NewScanRequestPB;
 using kudu::tserver::ScanResponsePB;
@@ -231,6 +243,136 @@ class AutoIncrementingItest : public KuduTest {
     return Status::OK();
   }
 
+  // Returns the index of the latest op received by any replica of the tablet.
+  Status GetLastReceivedOpIndex(const string& tablet_id, int64_t* index) {
+    std::unordered_map<string, itest::TServerDetails*> ts_map;
+    ValueDeleter deleter(&ts_map);
+    RETURN_NOT_OK(itest::CreateTabletServerMap(cluster_->master_proxy(),
+                                               cluster_->messenger(), &ts_map));
+    int64_t max_index = -1;
+    for (const auto& [_, ts] : ts_map) {
+      consensus::OpId op_id;
+      RETURN_NOT_OK(itest::GetLastOpIdForReplica(tablet_id, ts, consensus::RECEIVED_OPID,
+                                                 MonoDelta::FromSeconds(30), &op_id));
+      max_index = std::max(max_index, op_id.index());
+    }
+    *index = max_index;
+    return Status::OK();
+  }
+
+  // Information about the WAL of a tablet replica.
+  struct WalInfo {
+    // The smallest index of a REPLICATE entry, or -1 if there is none.
+    int64_t min_replicate_index = -1;
+    // Whether there is a REPLICATE entry without a matching COMMIT entry.
+    bool has_uncommitted_replicates = false;
+  };
+
+  // Reads the WAL of the tablet replica on the given tablet server.
+  // The WAL is read while the tablet server may be writing to or GCing it,
+  // so this may fail spuriously; callers should retry.
+  Status GetWalInfo(int ts_idx, const string& tablet_id, WalInfo* info) {
+    const string wal_dir = JoinPathSegments(cluster_->tablet_server(ts_idx)->wal_dir(),
+                                            Substitute("wals/$0", tablet_id));
+    std::shared_ptr<log::LogReader> reader;
+    RETURN_NOT_OK(log::LogReader::Open(env_, wal_dir, /*index*/nullptr, tablet_id,
+                                       /*metric_entity*/nullptr, /*file_cache*/nullptr,
+                                       &reader));
+    log::SegmentSequence segments;
+    reader->GetSegmentsSnapshot(&segments);
+    std::set<int64_t> replicate_indexes;
+    std::set<int64_t> commit_indexes;
+    unique_ptr<log::LogEntryPB> entry;
+    for (const auto& segment : segments) {
+      log::LogEntryReader entry_reader(segment.get());
+      while (true) {
+        const Status s = entry_reader.ReadNextEntry(&entry);
+        if (s.IsEndOfFile()) {
+          break;
+        }
+        RETURN_NOT_OK(s);
+        if (entry->type() == log::REPLICATE) {
+          replicate_indexes.insert(entry->replicate().id().index());
+        } else if (entry->type() == log::COMMIT) {
+          commit_indexes.insert(entry->commit().commited_op_id().index());
+        }
+      }
+    }
+    WalInfo result;
+    if (!replicate_indexes.empty()) {
+      result.min_replicate_index = *replicate_indexes.begin();
+    }
+    for (const auto idx : replicate_indexes) {
+      if (!ContainsKey(commit_indexes, idx)) {
+        result.has_uncommitted_replicates = true;
+        break;
+      }
+    }
+    *info = result;
+    return Status::OK();
+  }
+
+  // Waits until every REPLICATE entry in the WAL of the tablet replica on the
+  // given tablet server has a matching COMMIT entry in the WAL.
+  //
+  // The tablet servers are stopped with SIGKILL. With the tiny WAL segments
+  // and aggressive WAL GC of this test, a replica killed after its WAL was
+  // GCed down to a REPLICATE entry, but before the matching COMMIT entry was
+  // appended, has no COMMIT entry left in its WAL. Bootstrapping such a replica
+  // fails with "Corruption: pending operations should start at first operation
+  // after the committed operation (committed=0.0, first pending=...)".
+  void WaitForWalQuiesced(int ts_idx, const string& tablet_id) {
+    ASSERT_EVENTUALLY([&] {
+      WalInfo info;
+      ASSERT_OK(GetWalInfo(ts_idx, tablet_id, &info));
+      ASSERT_FALSE(info.has_uncommitted_replicates)
+          << Substitute("ts-$0: WAL has REPLICATE entries without COMMIT", ts_idx);
+    });
+  }
+
+  // Waits until the WALs of all the replicas of the tablet no longer contain
+  // any REPLICATE entry with index 'index' or lower, i.e. until the ops up to
+  // 'index' are flushed and their WAL segments are GCed. Also waits for the
+  // WALs to be quiesced (see WaitForWalQuiesced()). If 'expect_no_rows' is
+  // true, also waits until a scan of each replica returns no rows.
+  //
+  // This doesn't wait for a particular number of WAL files: the segment with
+  // the last REPLICATE entry is retained until a newer op is committed, and
+  // so are all the segments after it, which may contain only COMMIT entries.
+  // On a slow follower the COMMIT entries of the last ops may each end up in
+  // their own segment (the test rolls segments after 100 bytes), so the number
+  // of retained files varies.
+  void WaitForWalsGCed(const string& tablet_id, int64_t index, bool expect_no_rows) {
+    for (int i = 0; i < kNumTabletServers; i++) {
+      ASSERT_EVENTUALLY([&] {
+        WalInfo info;
+        ASSERT_OK(GetWalInfo(i, tablet_id, &info));
+        ASSERT_TRUE(info.min_replicate_index == -1 || info.min_replicate_index > index)
+            << Substitute("ts-$0: min REPLICATE index in WAL: $1, waiting for > $2",
+                          i, info.min_replicate_index, index);
+        ASSERT_FALSE(info.has_uncommitted_replicates)
+            << Substitute("ts-$0: WAL has REPLICATE entries without COMMIT", i);
+        LOG(INFO) << Substitute("ts-$0: min REPLICATE index in WAL: $1 (last insert: $2)",
+                                i, info.min_replicate_index, index);
+        if (expect_no_rows) {
+          vector<string> results;
+          ASSERT_OK(ScanTablet(i, tablet_id, &results));
+          ASSERT_TRUE(results.empty()) << Substitute("ts-$0: $1 rows", i, results.size());
+        }
+      });
+    }
+  }
+
+  // Scans the tablet replica on the given tablet server, retrying on errors.
+  // Right after a restart, a snapshot scan may fail with ServiceUnavailable
+  // until the replica has heard from a stable leader.
+  void ScanTabletEventually(int ts, const string& tablet_id, vector<string>* results) {
+    ASSERT_EVENTUALLY([&] {
+      results->clear();
+      ASSERT_OK(ScanTablet(ts, tablet_id, results));
+    });
+  }
+
  protected:
   unique_ptr<cluster::ExternalMiniCluster> cluster_;
   KuduSchema kudu_schema_;
@@ -355,29 +497,17 @@ TEST_F(AutoIncrementingItest, TestNegatives) {
 TEST_F(AutoIncrementingItest, BootstrapWithNoWals) {
   string tablet_uuid;
   ASSERT_OK(TestSetup(&tablet_uuid));
+  int64_t last_insert_index;
+  ASSERT_OK(GetLastReceivedOpIndex(tablet_uuid, &last_insert_index));
 
   // Delete the first 100 rows to make sure at least latest 2 wals
   // are not insert operations.
   for (int i = 0; i < 100; i++) {
     ASSERT_OK(DeleteRow(i, i + 1));
   }
-  vector<string> wal_dir_files;
 
-  // Ensure the wals are GC'd in all the tablet servers.
-  int i = 0;
-  while (i < kNumTabletServers) {
-    ASSERT_OK(ListFilesInDir(env_,
-                             JoinPathSegments(cluster_->tablet_server(0)->wal_dir(),
-                                              strings::Substitute("wals/$0", tablet_uuid)),
-                             &wal_dir_files));
-    ASSERT_FALSE(wal_dir_files.empty());
-    if (wal_dir_files.size() > 3) {
-      // We are still yet to GC the wal segments, check back the server after 50ms.
-      SleepFor(MonoDelta::FromMilliseconds(50));
-      continue;
-    }
-    i++;
-  }
+  // Ensure the wals with the insert operations are GC'd in all the tablet servers.
+  NO_FATALS(WaitForWalsGCed(tablet_uuid, last_insert_index, /*expect_no_rows=*/false));
 
   // Restart the cluster.
   cluster_->Shutdown();
@@ -391,7 +521,7 @@ TEST_F(AutoIncrementingItest, BootstrapWithNoWals) {
   NO_FATALS(ClusterVerifier(cluster_.get()).CheckCluster());
   for (int j = 0; j < kNumTabletServers; j++) {
     vector<string> results;
-    ASSERT_OK(ScanTablet(j, tablet_uuid, &results));
+    NO_FATALS(ScanTabletEventually(j, tablet_uuid, &results));
     LOG(INFO) << "Results size: " << results.size();
     for (int i = 0; i < results.size(); i++) {
       ASSERT_EQ(Substitute("(int32 c0=$0, int64 $1=$2, string c1=\"string_val\")", i + 100,
@@ -403,32 +533,17 @@ TEST_F(AutoIncrementingItest, BootstrapWithNoWals) {
 TEST_F(AutoIncrementingItest, BootstrapNoWalsNoData) {
   string tablet_uuid;
   ASSERT_OK(TestSetup(&tablet_uuid));
+  int64_t last_insert_index;
+  ASSERT_OK(GetLastReceivedOpIndex(tablet_uuid, &last_insert_index));
 
   // Delete all the rows.
   for (int i = 0; i < kNumRows; i++) {
     ASSERT_OK(DeleteRow(i, i + 1));
   }
 
-  // Ensure the wals are GC'd in all the tablet servers and there are no
-  // rows present.
-  vector<string> wal_dir_files;
-  int i = 0;
-  while (i < kNumTabletServers) {
-    ASSERT_OK(ListFilesInDir(env_,
-                             JoinPathSegments(cluster_->tablet_server(0)->wal_dir(),
-                                              strings::Substitute("wals/$0", tablet_uuid)),
-                             &wal_dir_files));
-    ASSERT_FALSE(wal_dir_files.empty());
-    vector<string> results;
-    ASSERT_OK(ScanTablet(i, tablet_uuid, &results));
-    if (wal_dir_files.size() > 3 || !results.empty()) {
-      // We are still yet to GC the wal segments or flush the deletes,
-      // check back the server after 50ms.
-      SleepFor(MonoDelta::FromMilliseconds(50));
-      continue;
-    }
-    i++;
-  }
+  // Ensure the wals with the insert operations are GC'd in all the tablet
+  // servers and there are no rows present.
+  NO_FATALS(WaitForWalsGCed(tablet_uuid, last_insert_index, /*expect_no_rows=*/true));
 
   // Restart the cluster.
   cluster_->Shutdown();
@@ -439,6 +554,10 @@ TEST_F(AutoIncrementingItest, BootstrapNoWalsNoData) {
   // from the data directories. We restart servers to force elections which in turn
   // writes more WAL entries which causes these flushes.
   for (int i = 0; i < kNumTabletServers; i++) {
+    // Wait for the previous restart to settle and for the WAL to be quiesced
+    // before killing the tablet server (see WaitForWalQuiesced()).
+    ASSERT_EVENTUALLY([&] { ASSERT_OK(ClusterVerifier(cluster_.get()).RunKsck()); });
+    NO_FATALS(WaitForWalQuiesced(i, tablet_uuid));
     cluster_->tablet_server(i)->Shutdown();
     ASSERT_OK(cluster_->tablet_server(i)->Restart());
   }
@@ -451,7 +570,7 @@ TEST_F(AutoIncrementingItest, BootstrapNoWalsNoData) {
   NO_FATALS(ClusterVerifier(cluster_.get()).CheckCluster());
   for (int j = 0; j < kNumTabletServers; j++) {
     vector<string> results;
-    ASSERT_OK(ScanTablet(j, tablet_uuid, &results));
+    NO_FATALS(ScanTabletEventually(j, tablet_uuid, &results));
     ASSERT_EQ(kNumRows, results.size());
     for (int i = 0; i < results.size(); i++) {
       ASSERT_EQ(Substitute("(int32 c0=$0, int64 $1=$2, string c1=\"string_val\")", i + kNumRows,
