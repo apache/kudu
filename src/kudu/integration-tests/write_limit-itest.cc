@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -260,9 +261,19 @@ class DisableWriteWhenExceedingQuotaTest : public KuduTest {
     rows.clear();
     ASSERT_OK(ScanWholeTable(client_table_.get(), &rows));
     ASSERT_EQ(rows.size(), 0);
-    // Insertion should work again
-    ASSERT_OK(InsertKeyToTable(client_table_.get(), good_session.get(), 0));
-    ASSERT_OK(good_session->Flush());
+    // Insertion should work again, but only once the master learns that the
+    // space has been reclaimed. Tablet servers recompute tablet statistics
+    // only every --update_tablet_stats_interval_ms (5 seconds by default)
+    // and report them to the master with the next heartbeat. So, when the
+    // last row is deleted, the master might still see the table above
+    // the size limit for a few more seconds, issuing authz tokens without
+    // the INSERT privilege. Since the tokens expire in a second, keep retrying
+    // until the client gets a token that allows inserting rows again.
+    ASSERT_EVENTUALLY([&] {
+      good_session = client_->NewSession();
+      ASSERT_OK(InsertKeyToTable(client_table_.get(), good_session.get(), 0));
+      ASSERT_OK(good_session->Flush());
+    });
     WaitForTServerUpdatesStatisticsToMaster(1000);
     // Remove the just inserted row to clean the table
     good_session = client_->NewSession();
