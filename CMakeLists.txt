@@ -487,15 +487,23 @@ if (${KUDU_USE_UBSAN})
 endif ()
 
 # Explicitly add rpath for the built binaries: depending on the layout of the
-# 3rd-party clang/clang++ binaries relative to the built-in prefix, CLANG omits
+# 3rd-party clang/clang++ binaries relative to the built-in prefix, CMake omits
 # adding rpath information into the result binaries if the location of the
-# clang/clang++ binary matches the compiled-in prefix, confusing it with the
+# compiler binary matches the compiled-in prefix, confusing it with the
 # system-wide prefix. Before the introduction of pre-built 3rd-party components,
 # the issue had been addressed by the 'clang-toolchain' link pointing to the
 # original LLVM/CLANG build directory instead of the installation directory,
 # but build directories aren't present when 3rd-party components are installed
 # from pre-built archives.
-if ("${COMPILER_FAMILY}" STREQUAL "clang")
+#
+# Add the rpath only if the compiler's executable is located under
+# ${THIRDPARTY_INSTALL_UNINSTRUMENTED_DIR}.
+get_filename_component(KUDU_COMPILER_REALPATH "${CMAKE_CXX_COMPILER}" REALPATH)
+get_filename_component(KUDU_THIRDPARTY_UNINSTRUMENTED_REALPATH
+                       "${THIRDPARTY_INSTALL_UNINSTRUMENTED_DIR}" REALPATH)
+string(FIND "${KUDU_COMPILER_REALPATH}" "${KUDU_THIRDPARTY_UNINSTRUMENTED_REALPATH}/"
+       KUDU_COMPILER_PREFIX_POS)
+if (KUDU_COMPILER_PREFIX_POS EQUAL 0)
   if (${KUDU_USE_TSAN})
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-rpath,${THIRDPARTY_INSTALL_TSAN_DIR}/lib")
   else ()
