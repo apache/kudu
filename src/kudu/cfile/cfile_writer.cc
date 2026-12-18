@@ -33,6 +33,7 @@
 #include "kudu/cfile/block_encodings.h"
 #include "kudu/cfile/block_pointer.h"
 #include "kudu/cfile/cfile.pb.h"
+#include "kudu/cfile/cfile_constants.h"
 #include "kudu/cfile/cfile_util.h"
 #include "kudu/cfile/index_btree.h"
 #include "kudu/cfile/type_encodings.h"
@@ -82,12 +83,7 @@ using std::vector;
 namespace kudu {
 namespace cfile {
 
-const char kMagicStringV1[] = "kuducfil";
-const char kMagicStringV2[] = "kuducfl2";
-const int kMagicLength = 8;
-const size_t kChecksumSize = sizeof(uint32_t);
-
-static const size_t kMinBlockSize = 512;
+static constexpr size_t kMinBlockSize = 512;
 
 class NonNullBitmapBuilder {
  public:

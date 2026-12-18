@@ -35,8 +35,8 @@
 #include "kudu/cfile/block_handle.h"
 #include "kudu/cfile/block_pointer.h"
 #include "kudu/cfile/cfile.pb.h"
+#include "kudu/cfile/cfile_constants.h"
 #include "kudu/cfile/cfile_util.h"
-#include "kudu/cfile/cfile_writer.h" // for kMagicString
 #include "kudu/cfile/index_btree.h"
 #include "kudu/cfile/type_encodings.h"
 #include "kudu/common/array_type_serdes.h"
@@ -116,8 +116,8 @@ extern constexpr const char* const TC_CFILE_CACHE_MISS_BYTES = "cfile_cache_miss
 extern constexpr const char* const TC_CFILE_INIT = "cfile_init";
 
 // Magic+Length: 8-byte magic, followed by 4-byte header size
-static const size_t kMagicAndLengthSize = 12;
-static const size_t kMaxHeaderFooterPBSize = 64*1024;
+static constexpr size_t kMagicAndLengthSize = 12;
+static constexpr size_t kMaxHeaderFooterPBSize = 64 * 1024;
 
 static Status ParseMagicAndLength(const Slice& data,
                                   uint8_t* cfile_version,
@@ -254,8 +254,11 @@ Status CFileReader::ReadAndParseHeader() {
     return Status::Corruption("invalid CFile header size", to_string(header_size));
   }
 
+  // ParseMagicAndLength() above would return non-OK if DCHECK below didn't hold
+  DCHECK_GE(kMaxHeaderFooterPBSize, header_size);
+
   // Setup the data slices.
-  uint8_t header_scratch[header_size];
+  uint8_t header_scratch[kMaxHeaderFooterPBSize];
   Slice header(header_scratch, header_size);
   uint8_t checksum_scratch[kChecksumSize];
   Slice checksum(checksum_scratch, kChecksumSize);
@@ -307,7 +310,10 @@ Status CFileReader::ReadAndParseFooter() {
         footer_size, file_size_));
   }
 
-  uint8_t footer_scratch[footer_size];
+  // ParseMagicAndLength() above would return non-OK if DCHECK below didn't hold
+  DCHECK_GE(kMaxHeaderFooterPBSize, footer_size);
+
+  uint8_t footer_scratch[kMaxHeaderFooterPBSize];
   Slice footer(footer_scratch, footer_size);
 
   uint8_t checksum_scratch[kChecksumSize];

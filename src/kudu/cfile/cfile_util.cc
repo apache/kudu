@@ -39,8 +39,6 @@ namespace cfile {
 
 using std::string;
 
-static const int kBufSize = 1024*1024;
-
 namespace {
 constexpr const size_t kIndexBlockSize = 32 * 1024;
 constexpr const int kBlockRestartInterval = 16;
@@ -120,6 +118,8 @@ Status DumpIterator(const CFileReader& reader,
                     std::ostream* out,
                     int num_rows,
                     int indent) {
+  static constexpr size_t kBufSize = 1024 * 1024;
+
   RowBlockMemory mem(8192);
   uint8_t buf[kBufSize];
   const TypeInfo* type = reader.type_info();

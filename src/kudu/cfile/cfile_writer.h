@@ -46,12 +46,6 @@ class FileMetadataPairPB;
 class IndexTreeBuilder;
 class TypeEncodingInfo;
 
-// Magic used in header/footer
-extern const char kMagicStringV1[];
-extern const char kMagicStringV2[];
-extern const int kMagicLength;
-extern const size_t kChecksumSize;
-
 class ArrayElemNumBuilder;
 class NonNullBitmapBuilder;
 
