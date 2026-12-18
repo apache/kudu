@@ -369,11 +369,7 @@ fi
 THIRDPARTY_BIN=$THIRDPARTY_DIR/installed/common/bin
 export PPROF_PATH=$THIRDPARTY_BIN/pprof
 
-if which ccache >/dev/null ; then
-  CLANG=$(pwd)/build-support/ccache-clang/clang
-else
-  CLANG=$THIRDPARTY_DIR/clang-toolchain/bin/clang
-fi
+CLANG=$THIRDPARTY_DIR/clang-toolchain/bin/clang
 
 # Select JDK for the local build and dist-test workers.
 #
@@ -438,6 +434,13 @@ CMAKE="$CMAKE $SOURCE_ROOT/build-support/enable_devtoolset.sh"
 
 CMAKE="$CMAKE $THIRDPARTY_BIN/cmake"
 CMAKE="$CMAKE -DCMAKE_BUILD_TYPE=$CMAKE_BUILD"
+
+# Enable using ccache. This works both for GCC and CLANG.
+if which ccache > /dev/null; then
+  # CMAKE_CXX_COMPILER_LAUNCHER is supported starting cmake 3.4, see
+  # https://cmake.org/cmake/help/latest/prop_tgt/LANG_COMPILER_LAUNCHER.html
+  CMAKE="$CMAKE -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+fi
 
 # On distributed tests, force dynamic linking even for release builds. Otherwise,
 # the test binaries are too large and we spend way too much time uploading them
