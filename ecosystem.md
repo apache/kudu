@@ -155,6 +155,13 @@ sources without having to develop custom data-access programs. See the
 [PowerExchange for Kudu documentation](https://docs.informatica.com/data-integration/powerexchange-adapters-for-informatica/10-5/powerexchange-for-kudu-user-guide/preface.html)
 for more details.
 
+#### [Paymos](https://paymos.io/)
+Paymos is a crypto payment processor for stablecoin invoices, payment channels,
+and withdrawals. The open-source
+[kudu-paymos-ingestor](https://github.com/Paymos-labs/kudu-paymos-ingestor)
+streams verified HMAC-SHA256 Paymos webhook events and exact-Decimal ledger
+snapshots directly into Apache Kudu tables for real-time reconciliation.
+
 ### Deployment and Orchestration
 
 #### [Apache Camel](https://camel.apache.org/)
