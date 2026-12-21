@@ -38,7 +38,8 @@ OpState::OpState(TabletReplica* tablet_replica)
       timestamp_(Timestamp()),
       timestamp_error_(0),
       arena_(1024),
-      external_consistency_mode_(CLIENT_PROPAGATED) {
+      external_consistency_mode_(CLIENT_PROPAGATED),
+      start_time_(MonoTime()) {
 }
 
 OpState::~OpState() {
