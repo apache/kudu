@@ -111,6 +111,8 @@ class MessengerBuilder {
   }
 
   // Set the maximum size of RPC message for sending and receiving.
+  // If not set, the messenger uses the current value of the
+  // --rpc_max_message_size flag, so runtime changes take effect.
   MessengerBuilder& set_rpc_max_message_size(int64_t rpc_max_message_size) {
     rpc_max_message_size_ = rpc_max_message_size;
     return *this;
@@ -284,7 +286,7 @@ class MessengerBuilder {
   MonoDelta connection_keepalive_time_;
   int acceptor_listen_backlog_;
   int num_reactors_;
-  int64_t rpc_max_message_size_;
+  std::optional<int64_t> rpc_max_message_size_;
   int min_negotiation_threads_;
   int max_negotiation_threads_;
   MonoDelta coarse_timer_granularity_;
@@ -454,7 +456,10 @@ class Messenger final {
     return rpc_negotiation_timeout_ms_;
   }
 
-  int64_t rpc_max_message_size() const { return rpc_max_message_size_; }
+  // Return the maximum size of an inbound RPC message (in bytes): the value
+  // set via MessengerBuilder, if any, or the current value of the
+  // --rpc_max_message_size flag.
+  int64_t rpc_max_message_size() const;
 
   // The name of the node where this Messenger is running. The best case is
   // FQDN retrieved using getaddrinfo(), but it might be just local hostname
@@ -576,8 +581,8 @@ class Messenger final {
   // Timeout in milliseconds after which an incomplete connection negotiation will timeout.
   const int64_t rpc_negotiation_timeout_ms_;
 
-  // Maximum RPC message size (in bytes) set by MessengerBuilder.
-  int64_t rpc_max_message_size_;
+  // Maximum RPC message size (in bytes) set by MessengerBuilder, if any.
+  std::optional<int64_t> rpc_max_message_size_;
 
   // The name of the node where this messenger is running.
   const std::string hostname_;

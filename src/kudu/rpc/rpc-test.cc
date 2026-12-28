@@ -1000,6 +1000,91 @@ TEST_P(TestRpc, TestRpcSidecarWithSizeLimits) {
   }
 }
 
+// Test that a Messenger created without an explicit max message size follows
+// runtime changes of --rpc_max_message_size, while a value set via
+// MessengerBuilder takes precedence over the flag.
+TEST_P(TestRpc, TestRpcMaxMessageSizeRuntimeFlag) {
+  FLAGS_rpc_max_message_size = 1 * 1024 * 1024;
+
+  MessengerBuilder mb("TestRpc.TestRpcMaxMessageSizeRuntimeFlag");
+  mb.set_metric_entity(metric_entity_);
+  shared_ptr<Messenger> messenger;
+  ASSERT_OK(mb.Build(&messenger));
+  ASSERT_EQ(1 * 1024 * 1024, messenger->rpc_max_message_size());
+
+  FLAGS_rpc_max_message_size = 4 * 1024 * 1024;
+  ASSERT_EQ(4 * 1024 * 1024, messenger->rpc_max_message_size());
+  messenger->Shutdown();
+
+  MessengerBuilder explicit_mb("TestRpc.TestRpcMaxMessageSizeRuntimeFlag.explicit");
+  explicit_mb.set_metric_entity(metric_entity_)
+             .set_rpc_max_message_size(2 * 1024 * 1024);
+  shared_ptr<Messenger> explicit_messenger;
+  ASSERT_OK(explicit_mb.Build(&explicit_messenger));
+  ASSERT_EQ(2 * 1024 * 1024, explicit_messenger->rpc_max_message_size());
+  FLAGS_rpc_max_message_size = 8 * 1024 * 1024;
+  ASSERT_EQ(2 * 1024 * 1024, explicit_messenger->rpc_max_message_size());
+  FLAGS_rpc_max_message_size = 1 * 1024 * 1024;
+  ASSERT_EQ(2 * 1024 * 1024, explicit_messenger->rpc_max_message_size());
+  explicit_messenger->Shutdown();
+}
+
+// Test that raising --rpc_max_message_size after the server messenger has been
+// created applies to subsequent inbound messages.
+TEST_P(TestRpc, TestRpcMaxMessageSizeRuntimeFlagReceive) {
+  FLAGS_rpc_max_message_size = 1 * 1024 * 1024;
+
+  Sockaddr server_addr = bind_addr();
+  MessengerBuilder mb("TestRpc.TestRpcMaxMessageSizeRuntimeFlagReceive");
+  mb.set_metric_entity(metric_entity_);
+  if (enable_ssl()) mb.enable_inbound_tls();
+  shared_ptr<Messenger> server_messenger;
+  ASSERT_OK(mb.Build(&server_messenger));
+  ASSERT_EQ(1 * 1024 * 1024, server_messenger->rpc_max_message_size());
+  ASSERT_OK(StartTestServerWithCustomMessenger(&server_addr, server_messenger, enable_ssl()));
+
+  FLAGS_rpc_max_message_size = 4 * 1024 * 1024;
+  ASSERT_EQ(4 * 1024 * 1024, server_messenger->rpc_max_message_size());
+
+  shared_ptr<Messenger> client_messenger;
+  ASSERT_OK(CreateMessenger("Client", &client_messenger, 1, enable_ssl(),
+                            "", "", "", "", 8 * 1024 * 1024));
+  Proxy p(client_messenger, server_addr, kRemoteHostName,
+          GenericCalculatorService::static_service_name());
+  // Two 1.5 MiB sidecars form a request larger than the original 1 MiB limit
+  // but smaller than the updated 4 MiB one.
+  ASSERT_OK(DoTestOutgoingSidecar(&p, 1536 * 1024, 1536 * 1024));
+}
+
+// Test that an explicit max message size set via MessengerBuilder is not
+// affected by later changes of --rpc_max_message_size.
+TEST_P(TestRpc, TestRpcMaxMessageSizeExplicitLimitReceive) {
+  FLAGS_rpc_max_message_size = 4 * 1024 * 1024;
+
+  Sockaddr server_addr = bind_addr();
+  MessengerBuilder mb("TestRpc.TestRpcMaxMessageSizeExplicitLimitReceive");
+  mb.set_metric_entity(metric_entity_)
+    .set_rpc_max_message_size(4 * 1024 * 1024);
+  if (enable_ssl()) mb.enable_inbound_tls();
+  shared_ptr<Messenger> server_messenger;
+  ASSERT_OK(mb.Build(&server_messenger));
+
+  // Lower the flag after the messenger has been created: the messenger must
+  // keep using its explicit limit.
+  FLAGS_rpc_max_message_size = 1 * 1024 * 1024;
+  ASSERT_EQ(4 * 1024 * 1024, server_messenger->rpc_max_message_size());
+  ASSERT_OK(StartTestServerWithCustomMessenger(&server_addr, server_messenger, enable_ssl()));
+
+  shared_ptr<Messenger> client_messenger;
+  ASSERT_OK(CreateMessenger("Client", &client_messenger, 1, enable_ssl(),
+                            "", "", "", "", 8 * 1024 * 1024));
+  Proxy p(client_messenger, server_addr, kRemoteHostName,
+          GenericCalculatorService::static_service_name());
+  // Two 1.5 MiB sidecars form a 3 MiB request: larger than the lowered flag
+  // value, but still within the explicit 4 MiB limit.
+  ASSERT_OK(DoTestOutgoingSidecar(&p, 1536 * 1024, 1536 * 1024));
+}
+
 // Test that the RpcSidecar transfers the expected messages.
 TEST_P(TestRpc, TestRpcSidecar) {
   // Set up server.

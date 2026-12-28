@@ -85,7 +85,6 @@ MessengerBuilder::MessengerBuilder(string name)
       connection_keepalive_time_(MonoDelta::FromMilliseconds(65000)),
       acceptor_listen_backlog_(AcceptorPool::kDefaultListenBacklog),
       num_reactors_(4),
-      rpc_max_message_size_(FLAGS_rpc_max_message_size),
       min_negotiation_threads_(0),
       max_negotiation_threads_(4),
       coarse_timer_granularity_(MonoDelta::FromMilliseconds(100)),
@@ -418,6 +417,10 @@ Messenger::Messenger(const MessengerBuilder& bld)
       .set_min_threads(bld.min_negotiation_threads_)
       .set_max_threads(bld.max_negotiation_threads_)
       .Build(&server_negotiation_pool_));
+}
+
+int64_t Messenger::rpc_max_message_size() const {
+  return rpc_max_message_size_.value_or(FLAGS_rpc_max_message_size);
 }
 
 uint32_t Messenger::GetInstanceCount() {
